@@ -229,9 +229,9 @@ REPLACEMENT_CANDIDATES = """
 MATCH (e:Evidence {id: $id})-[:FROM_SOURCE]->(src:Source)
 MATCH (o:Evidence)-[:FROM_SOURCE]->(s:Source)
 WHERE o.id <> e.id AND o.superseded_at IS NULL
-  AND (s.id = src.id OR EXISTS { (e)-[:SUPPORTS|CONTRADICTS|QUALIFIES]->(:Claim)<-[:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) })
+  AND (s.id = src.id OR EXISTS { (e)-[r1:SUPPORTS|CONTRADICTS|QUALIFIES]->(:Claim)<-[r2:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) WHERE type(r1) = type(r2) })
 RETURN properties(o) AS evidence, s{.id, .title, .kind} AS source, s.id = src.id AS same_source,
-       [(e)-[:SUPPORTS|CONTRADICTS|QUALIFIES]->(c:Claim)<-[:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) | c.id] AS shared_claims
+       [(e)-[r1:SUPPORTS|CONTRADICTS|QUALIFIES]->(c:Claim)<-[r2:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) WHERE type(r1) = type(r2) | c.id] AS shared_claims
 ORDER BY o.observed_at DESC, o.id
 """
 
@@ -325,6 +325,16 @@ ORDER BY d.id
 
 INTEGRITY_EVIDENCE = "MATCH (e:Evidence) RETURN e.id AS id, e.observed_at AS observed_at, e.recorded_at AS recorded_at ORDER BY e.id"
 
+INTEGRITY_STATE_EVENTS = """
+MATCH (d:Decision)-[:HAS_STATE_EVENT]->(e:StateEvent)
+RETURN d.id AS decision_id, e.id AS id, e.effective_at AS effective_at
+ORDER BY e.id
+"""
+
+INTEGRITY_SOURCES = "MATCH (s:Source) RETURN s.id AS id, s.kind AS kind ORDER BY s.id"
+
+INTEGRITY_MIGRATIONS = "MATCH (m:Migration) RETURN m.id AS id, m.skipped AS skipped ORDER BY m.id"
+
 # ------------------------------------------------------------------- search
 SEARCH = """
 MATCH (n)
@@ -337,4 +347,4 @@ ORDER BY label, id
 LIMIT 20
 """
 
-COUNT_BY_LABEL = "MATCH (n) RETURN labels(n)[0] AS label, count(n) AS n ORDER BY label"
+COUNT_BY_LABEL = "MATCH (n) WHERE NOT n:Migration RETURN labels(n)[0] AS label, count(n) AS n ORDER BY label"

@@ -87,14 +87,14 @@ def test_reaffirming_counts_as_assessment_but_keeps_the_flag_visible(client, clo
 
 # ------------------------------------------------------- evidence supersession
 def test_supersede_evidence_is_explicit_audited_and_preserves_links(client):
-    r = client.post("/api/evidence/EV-02/supersede", json={"actor": ACTOR, "reason": "RFC-022 re-ran the benchmark.", "replacement_id": "EV-06"})
+    r = client.post("/api/evidence/EV-02/supersede", json={"actor": ACTOR, "reason": "RFC-022 re-ran the benchmark."})
     assert r.status_code == 200, r.text
-    assert r.json()["evidence"]["replacement_evidence_id"] == "EV-06"
+    assert r.json()["evidence"].get("replacement_evidence_id") is None
     ev = r.json()["review_events"][0]
     assert ev["kind"] == "evidence_supersession" and ev["evidence_id"] == "EV-02" and ev["actor"] == ACTOR
     d = client.get("/api/decisions/DEC-014").json()
     ev02 = evidence(d, "EV-02")
-    assert ev02["relation"] == "SUPPORTS" and ev02["supersession"]["replacement_id"] == "EV-06"  # link kept
+    assert ev02["relation"] == "SUPPORTS" and ev02["supersession"]["reason"] == "RFC-022 re-ran the benchmark."  # link kept
     assert ev02["freshness"]["state"] == "stale"  # age is still reported separately
     assert [c["kind"] for c in d["stewardship"]["evidence_concerns"] if c["evidence_id"] == "EV-02"] == ["superseded"]
     assert d["decision"]["status"] == "accepted"

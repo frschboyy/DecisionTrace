@@ -82,6 +82,10 @@ const REASON_LABEL: Record<string, string> = {
   review_due_soon: 'Review due soon',
   evidence_freshness: 'Evidence needs re-check',
   proposal_evidence: "Proposal's evidence needs re-check",
+  proposal_review_overdue: "Proposal's review overdue",
+  proposal_review_due_today: "Proposal's review due today",
+  proposal_review_due_soon: "Proposal's review due soon",
+  proposal_contradiction: 'Evidence contradicts the proposal',
 }
 
 function Attention({ data }: { data: Overview }) {

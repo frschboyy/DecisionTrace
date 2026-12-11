@@ -40,6 +40,11 @@ export const STATUS: Record<Status, { label: string; color: string; icon: Lucide
   rejected: { label: 'Rejected', color: 'var(--color-bad)', icon: CircleX, hint: 'Not adopted' },
 }
 
+/** under_review means "not approved" only for a proposal: an accepted decision kept under review is still in force. */
+export function statusHint(status: Status, role?: 'proposal' | 'existing' | 'closed'): string {
+  return status === 'under_review' && role === 'existing' ? 'In force · under review' : STATUS[status].hint
+}
+
 export function StatusBadge({ status, size = 'sm' }: { status?: Status | null; size?: 'sm' | 'xs' }) {
   if (!status) return <span className="text-fg-4 text-xs">—</span>
   const s = STATUS[status]
@@ -212,12 +217,14 @@ export function Empty({ icon: Icon = CircleDashed, title, children, className }:
 
 export function ErrorState({ error, className }: { error: unknown; className?: string }) {
   const message = error instanceof Error ? error.message : 'Something went wrong.'
+  const server = ((error as { status?: number })?.status ?? 0) >= 500
   return (
     <div role="alert" className={cx('m-6 flex items-start gap-3 rounded-lg border border-[color-mix(in_srgb,var(--color-bad)_35%,transparent)] bg-[color-mix(in_srgb,var(--color-bad)_6%,transparent)] p-4', className)}>
       <TriangleAlert size={16} className="mt-0.5 shrink-0 text-bad" aria-hidden />
       <div>
         <div className="text-sm font-medium text-fg">Could not load this view</div>
         <div className="mt-0.5 text-xs text-fg-2">{message}</div>
+        {server && <div className="mt-1 text-xs text-fg-3">The stored data may be incomplete or malformed. <a href="/api/integrity" target="_blank" rel="noreferrer" className="underline">Open the integrity report</a></div>}
       </div>
     </div>
   )

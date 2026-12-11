@@ -61,6 +61,9 @@ def create_app(db_path=None) -> FastAPI:
     def s() -> Services:
         return state["s"]
 
+    def read(fn):
+        return s().graph.read(fn)  # one unit on the worker thread: no write lands mid-answer
+
     def found(value, what: str):
         if value is None:
             raise HTTPException(404, f"{what} not found")
@@ -68,7 +71,7 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/health")
     def health():
-        report = s().integrity.report()
+        report = read(s().integrity.report)
         return {"ok": True, "relate_version": relate.__version__, "store": str(s().graph.path), "counts": s().repo.counts(),
                 "integrity": {k: report[k] for k in ("ok", "errors", "warnings", "summary")}}
 
@@ -80,28 +83,28 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/overview")
     def overview():
-        return s().explorer.overview()
+        return read(s().explorer.overview)
 
     @api.get("/decisions", response_model=list[S.DecisionListItem])
     def list_decisions(q: Optional[str] = None, status: Optional[str] = None, component: Optional[str] = None,
                        needs_review: Optional[bool] = None):
-        return s().explorer.list_decisions(q, status, component, needs_review)
+        return read(lambda: s().explorer.list_decisions(q, status, component, needs_review))
 
     @api.get("/decisions/{decision_id}", response_model=S.DecisionDetail)
     def decision(decision_id: str):
-        return found(s().explorer.decision_detail(decision_id), f"Decision {decision_id}")
+        return found(read(lambda: s().explorer.decision_detail(decision_id)), f"Decision {decision_id}")
 
     @api.get("/decisions/{decision_id}/impact", response_model=S.Impact)
     def impact(decision_id: str):
-        return found(s().explorer.impact(decision_id), f"Decision {decision_id}")
+        return found(read(lambda: s().explorer.impact(decision_id)), f"Decision {decision_id}")
 
     @api.get("/reassessment")
     def reassessment(decision_id: Optional[str] = Query(None, max_length=40)):
-        return s().explorer.reassessment(decision_id)
+        return read(lambda: s().explorer.reassessment(decision_id))
 
     @api.get("/decisions/{decision_id}/graph", response_model=S.Neighbourhood)
     def graph(decision_id: str):
-        return found(s().explorer.neighbourhood(decision_id), f"Decision {decision_id}")
+        return found(read(lambda: s().explorer.neighbourhood(decision_id)), f"Decision {decision_id}")
 
     @api.get("/decisions/{decision_id}/state", response_model=S.DecisionStateAsOf)
     def state_as_of(decision_id: str, as_of: str = Query(..., description="YYYY-MM-DD or ISO timestamp")):
@@ -177,12 +180,12 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/reviews")
     def reviews():
-        return s().reviews.items()
+        return read(s().reviews.items)
 
     @api.get("/history", response_model=S.Timeline)
     def history(as_of: Optional[str] = None):
         try:
-            return s().history.timeline(as_of)
+            return read(lambda: s().history.timeline(as_of))
         except ValueError:
             raise HTTPException(422, "as_of must be YYYY-MM-DD or an ISO-8601 timestamp")
 

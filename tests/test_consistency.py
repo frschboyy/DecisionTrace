@@ -126,17 +126,26 @@ def retract(c, ev, reason="Marked by mistake; the benchmark still applies."):
 
 
 def test_replacement_candidates_share_a_source_or_claim(client):
-    cands = {x["id"]: x for x in client.get("/api/evidence/EV-02/replacement-candidates").json()}
-    assert "EV-06" in cands and cands["EV-06"]["shared_claims"] == ["CLM-014-2"]
+    cands = {x["id"]: x for x in client.get("/api/evidence/EV-05/replacement-candidates").json()}
+    assert cands["EV-06"]["same_source"] and cands["EV-06"]["shared_claims"] == []
     assert client.get("/api/evidence/EV-13/replacement-candidates").json() == []
     assert client.get("/api/evidence/EV-404/replacement-candidates").status_code == 404
 
 
 def test_mutual_replacement_is_refused(client):
-    assert supersede(client, "EV-02", "EV-06").status_code == 200
-    r = supersede(client, "EV-06", "EV-02")
+    assert supersede(client, "EV-05", "EV-06").status_code == 200
+    r = supersede(client, "EV-06", "EV-05")
     assert r.status_code == 409 and "replace each other" in r.json()["detail"]
-    assert "EV-02" not in {x["id"] for x in client.get("/api/evidence/EV-06/replacement-candidates").json()}
+    assert "EV-05" not in {x["id"] for x in client.get("/api/evidence/EV-06/replacement-candidates").json()}
+
+
+def test_replacement_must_bear_on_a_claim_the_same_way(client):
+    """N6: EV-06 only QUALIFIES CLM-014-2, which EV-02 SUPPORTS; EV-04 CONTRADICTS it. Neither replaces EV-02."""
+    assert client.get("/api/evidence/EV-02/replacement-candidates").json() == []
+    assert "EV-04" not in {x["id"] for x in client.get("/api/evidence/EV-06/replacement-candidates").json()
+                           if not x["same_source"]}
+    r = supersede(client, "EV-02", "EV-06")
+    assert r.status_code == 422 and client.get("/api/nodes/EV-02").json()["node"]["supersession"] is None
 
 
 def test_unrelated_replacement_is_refused(client):
@@ -146,18 +155,18 @@ def test_unrelated_replacement_is_refused(client):
 
 
 def test_retraction_is_append_only_and_restores_the_flag(client, clock):
-    assert supersede(client, "EV-02", "EV-06").status_code == 200
+    assert supersede(client, "EV-02").status_code == 200
     assert retract(client, "EV-02", reason="no").status_code == 422  # reason required
     r = retract(client, "EV-02")
     assert r.status_code == 200 and r.json()["evidence"].get("superseded_at") is None
     ev = r.json()["review_events"][0]
-    assert ev["kind"] == "evidence_supersession_retracted" and ev["replacement_id"] == "EV-06" and ev["retracted_actor"] == ACTOR
+    assert ev["kind"] == "evidence_supersession_retracted" and ev.get("replacement_id") is None and ev["retracted_actor"] == ACTOR
     kinds = [e["kind"] for e in client.get("/api/decisions/DEC-014").json()["review_events"] if e.get("evidence_id") == "EV-02"]
     assert kinds == ["evidence_supersession", "evidence_supersession_retracted"]  # both kept
     node = client.get("/api/nodes/EV-02").json()["node"]
     assert node["supersession"] is None and node["freshness"]["state"] == "stale"  # back to plain stale
     assert retract(client, "EV-02").status_code == 409  # nothing left to retract
-    assert supersede(client, "EV-02", "EV-06").status_code == 200  # can be recorded again
+    assert supersede(client, "EV-02").status_code == 200  # can be recorded again
 
 
 # ---------------------------------------------------------------- F13 / F18 / F19: review queue
@@ -196,11 +205,11 @@ def test_sources_list_and_graph_nodes_carry_freshness(client, clock):
     sources = {s["id"]: s for s in client.get("/api/sources").json()}
     assert sources["SRC-BENCH-0310"]["freshness"]["stale"] == 1
     assert sources["SRC-ADR-014"]["freshness"] == {"stale": 0, "due_soon": 0, "unknown": 0, "superseded": 0}
-    supersede(client, "EV-02", "EV-06")
+    supersede(client, "EV-02")
     assert client.get("/api/sources").json() and \
         {s["id"]: s for s in client.get("/api/sources").json()}["SRC-BENCH-0310"]["freshness"]["superseded"] == 1
     nodes = {n["id"]: n for n in client.get("/api/decisions/DEC-014/graph").json()["nodes"]}
-    assert nodes["EV-02"]["freshness"]["state"] == "stale" and nodes["EV-02"]["supersession"]["replacement_id"] == "EV-06"
+    assert nodes["EV-02"]["freshness"]["state"] == "stale" and nodes["EV-02"]["supersession"] is not None
     assert "freshness" in client.get("/api/evidence/EV-02").json()
 
 

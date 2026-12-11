@@ -148,7 +148,8 @@ class GraphRepository:
 
     def integrity_inputs(self) -> dict:
         return {"supersessions": self.g.query(Q.INTEGRITY_SUPERSESSIONS), "decisions": self.g.query(Q.INTEGRITY_DECISIONS),
-                "evidence": self.g.query(Q.INTEGRITY_EVIDENCE)}
+                "evidence": self.g.query(Q.INTEGRITY_EVIDENCE), "state_events": self.g.query(Q.INTEGRITY_STATE_EVENTS),
+                "sources": self.g.query(Q.INTEGRITY_SOURCES), "migrations": self.g.query(Q.INTEGRITY_MIGRATIONS)}
 
     def counts(self) -> dict[str, int]:
         return {r["label"]: r["n"] for r in self.g.query(Q.COUNT_BY_LABEL)}

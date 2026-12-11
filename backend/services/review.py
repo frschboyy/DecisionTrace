@@ -87,6 +87,8 @@ CONCLUSIVE_ACTIONS = {"accept_proposal", "reject_proposal", "mark_contested", "r
 def is_assessment(e: dict) -> bool:
     if e.get("from_state") is None or e.get("to_state") in ("superseded", "under_review"):
         return False
+    if e.get("origin") == "migration" or not e.get("effective_at"):  # reconstructed or undatable: not a human assessment
+        return False
     if e.get("action"):
         return e["action"] in CONCLUSIVE_ACTIONS
     return e["to_state"] != e["from_state"]  # seed/legacy events carry no action: a real status change
@@ -107,15 +109,16 @@ def created_by(events: list[dict]) -> str | None:
     return first["actor"]
 
 
-def schedule_state(next_review_at: str | None, assessed_at: str | None, now: str) -> str | None:
+def schedule_state(next_review_at: str | None, assessed_at: str | None, now: str, scheduled_at: str | None = None) -> str | None:
     """scheduled / due_soon / due_today / overdue / done, or None when no review is scheduled.
 
     Dates are UTC calendar days: a review is due through the whole of its day and overdue only from
-    the next one. It counts as done when the decision was assessed on or after its scheduled day."""
+    the next one. It counts as done when the decision was assessed on or after its scheduled day and
+    after the review was scheduled (an assessment made before someone set the date does not answer it)."""
     if not next_review_at:
         return None
     due, today = next_review_at[:10], now[:10]
-    if assessed_at and assessed_at[:10] >= due:
+    if assessed_at and assessed_at >= max(due, scheduled_at or ""):
         return "done"
     if today > due:
         return "overdue"
@@ -126,9 +129,15 @@ def schedule_state(next_review_at: str | None, assessed_at: str | None, now: str
 
 
 # Queue urgency: the lowest rank among an item's reasons decides its place, and that reason leads.
-PRIORITY = {"review_overdue": 0, "contradicting_evidence": 1, "status_contested": 1, "orphaned_proposal": 2,
-            "competing_proposal": 2, "review_due_today": 3, "review_due_soon": 3, "evidence_freshness": 4,
-            "proposal_evidence": 4, "status_under_review": 5}
+# Proposals never outrank a due review; a proposal's own schedule and contradictions rank like the decision's.
+PRIORITY = {"review_overdue": 0, "proposal_review_overdue": 0,
+            "contradicting_evidence": 1, "status_contested": 1, "proposal_contradiction": 1,
+            "review_due_today": 2, "proposal_review_due_today": 2,
+            "review_due_soon": 3, "proposal_review_due_soon": 3,
+            "evidence_freshness": 4, "proposal_evidence": 4,
+            "competing_proposal": 5, "orphaned_proposal": 5,
+            "status_under_review": 6}
+DUE = ("overdue", "due_today", "due_soon")
 
 
 class ReviewService:
@@ -137,7 +146,7 @@ class ReviewService:
 
     # ------------------------------------------------------------- context
     def _accepted_at(self, decision_id: str) -> str | None:
-        accepted = [e["effective_at"] for e in self.repo.decision_events(decision_id) if e["to_state"] == "accepted"]
+        accepted = [e["effective_at"] for e in self.repo.decision_events(decision_id) if e["to_state"] == "accepted" and e.get("effective_at")]
         return accepted[0] if accepted else None
 
     def context(self, decision: dict) -> dict:
@@ -160,7 +169,8 @@ class ReviewService:
 
     def open_contradictions(self, decision: dict, rows: list[dict], accepted_at: str | None) -> list[dict]:
         baseline = self._baseline(decision, accepted_at)
-        return [c for c in rows if c["relation"] == "CONTRADICTS" and c["evidence"]["recorded_at"] > baseline
+        # a missing recorded_at is unknown, not "recorded after baseline"; the integrity check reports it
+        return [c for c in rows if c["relation"] == "CONTRADICTS" and (c["evidence"].get("recorded_at") or "") > baseline
                 and acknowledgement(c["relation_props"]) is None]
 
     def available_actions(self, decision: dict, ctx: dict | None = None) -> list[str]:
@@ -208,7 +218,7 @@ class ReviewService:
             if d["status"] in TERMINAL:
                 continue
             if dec_id in orphaned:
-                items.append(self._orphan_item(row, orphaned[dec_id]))
+                items.append(self._orphan_item(row, orphaned[dec_id], challenge_rows.get(dec_id, [])))
                 continue
             if dec_id in proposers:
                 continue  # reviewed inside the item of the decision it would replace
@@ -222,24 +232,49 @@ class ReviewService:
                 reasons.append("contradicting_evidence")
             if d["status"] in UNDER_REVIEW:
                 reasons.append(f"status_{d['status']}")
-            if steward["schedule"] in ("overdue", "due_today", "due_soon"):
+            if steward["schedule"] in DUE:
                 reasons.append(f"review_{steward['schedule']}")
             if any(c["needs_review"] for c in steward["evidence_concerns"]):
                 reasons.append("evidence_freshness")
-            proposal_concerns = {p["proposal"]["id"]: self.stewardship(p["proposal"])["evidence_concerns"]
-                                 for p in proposals.get(dec_id, [])}
+            # A proposal is reviewed inside its target's item, so its own schedule, contradictions and
+            # evidence concerns are carried there (naming the proposal) rather than lost.
+            proposal_state = {}
+            for p in proposals.get(dec_id, []):
+                ps = self.stewardship(p["proposal"])
+                proposal_state[p["proposal"]["id"]] = {
+                    "stewardship": ps,
+                    "open_contradictions": [c["evidence"]["id"] for c in self.open_contradictions(
+                        p["proposal"], challenge_rows.get(p["proposal"]["id"], []), None)]}
+            proposal_concerns = {pid: st["stewardship"]["evidence_concerns"] for pid, st in proposal_state.items()}
+            for sched in DUE:
+                if any(st["stewardship"]["schedule"] == sched for st in proposal_state.values()):
+                    reasons.append(f"proposal_review_{sched}")
+            if any(st["open_contradictions"] for st in proposal_state.values()):
+                reasons.append("proposal_contradiction")
             if any(c["needs_review"] for cs in proposal_concerns.values() for c in cs):
                 reasons.append("proposal_evidence")
             if not reasons:
                 continue
             items.append(self._build_item(row, reasons, proposals.get(dec_id, []), challenge_rows.get(dec_id, []),
-                                          open_challenges, accepted_at, steward, proposal_concerns))
+                                          open_challenges, accepted_at, steward, proposal_concerns, proposal_state))
         for item in items:
             item["lead_reason"] = min(item["reasons"], key=lambda r: PRIORITY.get(r, 9))
             item["priority"] = PRIORITY.get(item["lead_reason"], 9)
-        items.sort(key=lambda i: i["opened_at"], reverse=True)
-        items.sort(key=lambda i: i["priority"])  # stable: most urgent first, newest first within a rank
+        # Most urgent first; within a rank the earliest relevant date (the review date for schedule
+        # reasons, else when the item opened), then id, so the order is the same on every run.
+        items.sort(key=lambda i: (i["priority"], self._relevant_date(i), i["decision"]["id"]))
         return items
+
+    @staticmethod
+    def _relevant_date(item: dict) -> str:
+        lead = item["lead_reason"]
+        if lead.startswith("review_"):
+            return (item["decision"].get("next_review_at") or "")[:10]
+        if lead.startswith("proposal_review_"):
+            sched = lead.removeprefix("proposal_review_")
+            return min(((p.get("stewardship") or {}).get("next_review_at") or "")[:10] for p in item["proposals"]
+                       if (p.get("stewardship") or {}).get("schedule") == sched)
+        return item["opened_at"] or ""
 
     def stewardship(self, decision: dict, events: list[dict] | None = None, claims: list[dict] | None = None,
                     now: str | None = None) -> dict:
@@ -250,12 +285,17 @@ class ReviewService:
         assessed = last_assessed(events)
         assessed_at = assessed["effective_at"] if assessed else None
         terminal = decision["status"] in TERMINAL
+        scheduled_at = None
+        if decision.get("next_review_at") and not terminal:
+            scheduled_at = max((e.get("effective_at") or "" for e in self.repo.decision_review_events(decision["id"])
+                                if e.get("field") == "next_review_at" and e.get("new_value") == decision["next_review_at"]),
+                               default=None) or None
         return {
             "owner": decision.get("owner") or None,
             "created_by": created_by(events),
             "last_assessed": assessed and {k: assessed.get(k) for k in ("id", "effective_at", "actor", "to_state", "action")},
             "next_review_at": decision.get("next_review_at"),
-            "schedule": None if terminal else schedule_state(decision.get("next_review_at"), assessed_at, now),
+            "schedule": None if terminal else schedule_state(decision.get("next_review_at"), assessed_at, now, scheduled_at),
             "evidence_concerns": [] if terminal else decision_concerns(claims, assessed_at),
         }
 
@@ -265,8 +305,15 @@ class ReviewService:
                 return item
         return None
 
-    def _orphan_item(self, row: dict, links: list[dict]) -> dict:
+    def _orphan_item(self, row: dict, links: list[dict], challenge_rows: list[dict] | None = None) -> dict:
         d = row["decision"]
+        steward = self.stewardship(d)
+        open_challenges = self.open_contradictions(d, challenge_rows or [], None)
+        reasons = ["orphaned_proposal"]
+        if open_challenges:
+            reasons.append("contradicting_evidence")
+        if steward["schedule"] in DUE:
+            reasons.append(f"review_{steward['schedule']}")
         targets = []
         for link in links:
             t = link["target"]
@@ -283,10 +330,11 @@ class ReviewService:
             "id": f"RV-{d['id']}",
             "kind": "orphaned_proposal",
             "decision": {**d, "components": row["components"]},
-            "reasons": ["orphaned_proposal"],
+            "reasons": reasons,
             "explanation": explanation,
             "orphaned_targets": targets,
-            "opened_at": max(link["edge"]["proposed_at"] for link in links),
+            "stewardship": steward,
+            "opened_at": max((link["edge"].get("proposed_at") or d.get("created_at") or "" for link in links), default=""),
             "existing_claims": group_claims(self.repo.lineage(d["id"])),
             "proposals": [],
             "challenges": [],
@@ -317,7 +365,7 @@ class ReviewService:
             return {"state": "unreviewed"}
         if decision["status"] in UNDER_REVIEW:
             return {"state": "unresolved", **ack}
-        outcome = next((e for e in events if e.get("origin") == "review" and e["effective_at"] >= ack["reviewed_at"]
+        outcome = next((e for e in events if e.get("origin") == "review" and (e.get("effective_at") or "") >= ack["reviewed_at"]
                         and (e["to_state"] != e.get("from_state") or e.get("action") == "reaffirm")), None)
         if outcome:
             return {"state": "resolved", **ack, "outcome": {k: outcome.get(k) for k in ("id", "action", "to_state", "effective_at")}}
@@ -325,7 +373,7 @@ class ReviewService:
 
     def _build_item(self, row: dict, reasons: list[str], proposals: list[dict], challenges: list[dict],
                     open_challenges: list[dict], accepted_at: str | None, steward: dict,
-                    proposal_concerns: dict[str, list[dict]] | None = None) -> dict:
+                    proposal_concerns: dict[str, list[dict]] | None = None, proposal_state: dict | None = None) -> dict:
         d = row["decision"]
         existing_claims = group_claims(self.repo.lineage(d["id"]))
         proposal_views = []
@@ -337,9 +385,12 @@ class ReviewService:
                 ec = existing_subjects.get(pc["subject"])
                 differences.append({"subject": pc["subject"], "existing_claim": ec and {"id": ec["id"], "text": ec["text"]},
                                     "proposal_claim": {"id": pc["id"], "text": pc["text"]}})
+            st = (proposal_state or {}).get(p["proposal"]["id"], {})
             proposal_views.append({"decision": p["proposal"], "edge": p["edge"], "claims": p_claims,
                                    "differences": differences,
-                                   "evidence_concerns": (proposal_concerns or {}).get(p["proposal"]["id"], [])})
+                                   "evidence_concerns": (proposal_concerns or {}).get(p["proposal"]["id"], []),
+                                   "stewardship": st.get("stewardship"),
+                                   "open_contradictions": st.get("open_contradictions", [])})
         events = self.repo.decision_events(d["id"])
         baseline = self._baseline(d, accepted_at)
         open_ids = {(c["evidence"]["id"], c["claim"]["id"]) for c in open_challenges}
@@ -347,14 +398,18 @@ class ReviewService:
                             "claim": c["claim"], "evidence": c["evidence"], "source": c["source"],
                             "unreviewed": (c["evidence"]["id"], c["claim"]["id"]) in open_ids,
                             "acknowledgement": self.challenge_state(d, c["relation_props"], events)}
-                           for c in challenges if c["evidence"]["recorded_at"] > baseline]
-        opened = [c["evidence"]["recorded_at"] for c in open_challenges] + [p["edge"]["proposed_at"] for p in proposals]
+                           for c in challenges if (c["evidence"].get("recorded_at") or "") > baseline]
+        opened = [c["evidence"].get("recorded_at") for c in open_challenges] + [p["edge"].get("proposed_at") for p in proposals]
         if d["status"] in UNDER_REVIEW:
-            opened.append(d["status_changed_at"])
+            opened.append(d.get("status_changed_at"))
         if any(r.startswith("review_") for r in reasons):
             opened.append(min(d["next_review_at"], now_iso()))
+        for st in (proposal_state or {}).values():
+            if st["stewardship"]["schedule"] in DUE:
+                opened.append(min(st["stewardship"]["next_review_at"], now_iso()))
         opened += [c["since"] for c in steward["evidence_concerns"] if c["needs_review"]]
         opened += [c["since"] for cs in (proposal_concerns or {}).values() for c in cs if c["needs_review"] and c["since"]]
+        opened = [o for o in opened if o]  # a missing timestamp is skipped, never invented
         kind = "proposal_review" if proposals else "reconsideration"
         return {
             "id": f"RV-{d['id']}",
@@ -364,9 +419,9 @@ class ReviewService:
             "target_in_force": kind == "proposal_review" and accepted_at is not None,
             "decision": {**d, "components": row["components"]},
             "reasons": reasons,
-            "explanation": self._explain(d, kind, proposals, challenge_views, steward, proposal_concerns or {}),
+            "explanation": self._explain(d, kind, proposals, challenge_views, steward, proposal_concerns or {}, proposal_state or {}),
             "stewardship": steward,
-            "opened_at": max(opened) if opened else d["status_changed_at"],
+            "opened_at": max(opened) if opened else (d.get("status_changed_at") or d.get("created_at") or ""),
             "existing_claims": existing_claims,
             "proposals": proposal_views,
             "challenges": challenge_views,
@@ -375,7 +430,7 @@ class ReviewService:
 
     @staticmethod
     def _explain(d: dict, kind: str, proposals: list[dict], challenges: list[dict], steward: dict,
-                 proposal_concerns: dict[str, list[dict]]) -> str:
+                 proposal_concerns: dict[str, list[dict]], proposal_state: dict | None = None) -> str:
         parts = []
         if kind == "proposal_review":
             ids = ", ".join(p["proposal"]["id"] for p in proposals)
@@ -409,6 +464,16 @@ class ReviewService:
             pf = sorted({f"{c['evidence_id']} ({c['kind']})" for c in concerns if c["needs_review"]})
             if pf:
                 parts.append(f"Evidence supporting the proposal {pid} needs a re-check before it is accepted: {', '.join(pf)}.")
+        for pid, st in sorted((proposal_state or {}).items()):
+            ps = st["stewardship"]
+            if ps["schedule"] == "overdue":
+                parts.append(f"The proposal {pid}'s own scheduled review on {ps['next_review_at'][:10]} has passed.")
+            elif ps["schedule"] == "due_today":
+                parts.append(f"The proposal {pid}'s own scheduled review is due today.")
+            elif ps["schedule"] == "due_soon":
+                parts.append(f"The proposal {pid}'s own scheduled review on {ps['next_review_at'][:10]} is coming up.")
+            if st["open_contradictions"]:
+                parts.append(f"Evidence contradicts the proposal {pid} and has not been acknowledged: {', '.join(st['open_contradictions'])}.")
         return " ".join(parts)
 
     # -------------------------------------------------------------- actions

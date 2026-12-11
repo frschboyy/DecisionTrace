@@ -60,6 +60,9 @@ def load_sources() -> dict[str, str]:
     return {s["id"]: (SOURCES_DIR / s["path"]).read_text(encoding="utf-8") for s in data.SOURCES}
 
 
+SEED_ISSUES_MARKER = "MIG-seed-issues"
+
+
 def seed_graph(g: Graph) -> None:
     texts = load_sources()
 
@@ -111,6 +114,9 @@ def seed_graph(g: Graph) -> None:
             create_node(g, "Issue", {k: v for k, v in i.items() if k not in ("decision", "component")})
             create_rel(g, "Issue", i["id"], "DEPENDS_ON", "Decision", i["decision"])
             create_rel(g, "Issue", i["id"], "IN_COMPONENT", "Component", i["component"])
+        # the demo issues are in: the upgrade must never add them again (e.g. after one is deleted)
+        g.query("CREATE (:Migration {id: $id, applied_at: $at, added: [], skipped: []})",
+                {"id": SEED_ISSUES_MARKER, "at": data.STATE_EVENTS[-1][3]})
         for p in data.PULL_REQUESTS:
             create_node(g, "PullRequest", {k: v for k, v in p.items() if k != "issue"})
             create_rel(g, "PullRequest", p["id"], "IMPLEMENTS", "Issue", p["issue"])

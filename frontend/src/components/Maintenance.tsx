@@ -86,6 +86,7 @@ export function EvidenceConcerns({ concerns, compact }: { concerns: EvidenceConc
               <li key={`${c.evidence_id}-${c.kind}`} className="flex flex-wrap items-baseline gap-x-2 text-xs">
                 <EntityLink id={c.evidence_id} label="Evidence" showTitle={false} />
                 <span className={cx('font-mono text-2xs', c.kind === 'superseded' ? 'text-contest' : 'text-warn')}>{CONCERN_LABEL[c.kind]}</span>
+                {c.also_stale && <span className="font-mono text-2xs text-warn" title="Also past its freshness interval; superseded and stale are separate facts">Stale</span>}
                 {c.policy && <span className="font-mono text-2xs text-fg-4" title="Configured with DECISIONTRACE_FRESHNESS_POLICY">· {c.policy.source_kind} policy: re-check after {c.policy.review_after_days} days</span>}
                 {!c.needs_review && <span className="font-mono text-2xs text-fg-4" title="The decision was assessed after this concern arose">· considered at last assessment</span>}
                 {!compact && (
@@ -127,13 +128,15 @@ function ApprovedBy({ t }: { t: LineageTransition }) {
 }
 
 export function LineageView({ lineage, current }: { lineage: Lineage; current: string }) {
-  if (lineage.decisions.length < 2 && !lineage.pending.length && !lineage.integrity.length) return null
+  if (lineage.decisions.length < 2 && !lineage.pending.length && !lineage.rejected?.length && !lineage.integrity.length) return null
   const edge = new Map(lineage.transitions.map((t) => [`${t.from}|${t.to}`, t]))
   return (
     <section aria-labelledby="lineage-chain">
       <SectionHeader id="lineage-chain" title="Decision lineage" count={lineage.decisions.length} />
       <p className="mb-2 text-2xs text-fg-4">Each decision appears after everything it replaced, and names exactly what it replaced, so parallel lines and merges are never read as one chain. Only approved supersessions count; pending proposals are listed below and replace nothing yet.</p>
-      {lineage.integrity.map((p) => (
+      {lineage.integrity.map((p) => p.kind === 'truncated' ? (
+        <div key={p.kind} className="mb-2 rounded-md border border-line bg-s2 px-3 py-2 text-xs text-fg-3">{p.explanation}</div>
+      ) : (
         <div key={p.kind + p.decisions.join()} role="alert" className="mb-2 flex gap-2 rounded-md border border-bad/40 bg-bad/5 px-3 py-2 text-xs text-fg-2">
           <TriangleAlert size={13} className="mt-0.5 shrink-0 text-bad" /><span><span className="font-semibold text-bad">Integrity problem.</span> {p.explanation}</span>
         </div>
@@ -175,7 +178,14 @@ export function LineageView({ lineage, current }: { lineage: Lineage; current: s
       </ol>
       {lineage.pending.map((p) => (
         <div key={`${p.from}-${p.to}`} className="mt-2 rounded-md border border-dashed border-warn/45 px-4 py-2 text-xs text-fg-2">
-          <EntityLink id={p.from} label="Decision" showTitle={false} /> proposes to supersede <EntityLink id={p.to} label="Decision" showTitle={false} /> (proposed {fmtDate(p.proposed_at)}, <span className="text-warn">not approved</span>). {p.rationale && <span className="text-fg-3">{p.rationale}</span>}
+          {p.orphaned && <span className="mr-1.5 font-mono text-2xs text-bad">Orphaned proposal</span>}
+          <EntityLink id={p.from} label="Decision" showTitle={false} /> proposes to supersede <EntityLink id={p.to} label="Decision" showTitle={false} /> (proposed {fmtDate(p.proposed_at)}, <span className="text-warn">not approved</span>){p.orphaned && <span className="text-bad">; {p.to} is no longer in force, so it cannot be accepted as written</span>}. {p.rationale && <span className="text-fg-3">{p.rationale}</span>}
+        </div>
+      ))}
+      {lineage.rejected?.map((p) => (
+        <div key={`rej-${p.from}-${p.to}`} className="mt-2 rounded-md border border-line px-4 py-2 text-xs text-fg-3 opacity-80">
+          <span className="mr-1.5 font-mono text-2xs text-bad">Rejected proposal</span>
+          <EntityLink id={p.from} label="Decision" showTitle={false} /> proposed to supersede <EntityLink id={p.to} label="Decision" showTitle={false} />; rejected {fmtDate(p.decided_at)}. It never replaced {p.to}.
         </div>
       ))}
     </section>
@@ -228,6 +238,7 @@ export function StewardshipDialog({ detail, onClose }: { detail: DecisionDetail;
   const d = detail.decision
   const s = detail.stewardship
   const terminal = d.status === 'superseded' || d.status === 'rejected'
+  const [todayUtc] = useState(() => new Date().toISOString().slice(0, 10))  // backend dates are UTC days
   const [reviewer] = useReviewer()
   const [actor, setActor] = useState(reviewer)
   const [owner, setOwner] = useState(s.owner ?? '')
@@ -254,7 +265,7 @@ export function StewardshipDialog({ detail, onClose }: { detail: DecisionDetail;
       <div className="grid grid-cols-2 gap-3">
         <label className="text-xs text-fg-2">Owner<input value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="Person or role" className={input} /></label>
         <label className="text-xs text-fg-2">Next review {terminal && <span className="text-fg-4">(not in force)</span>}
-          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} disabled={terminal} className={cx(input, 'disabled:opacity-40')} />
+          <input type="date" value={date} min={todayUtc} onChange={(e) => setDate(e.target.value)} disabled={terminal} className={cx(input, 'disabled:opacity-40')} title="Dates are UTC days; today or later" />
         </label>
       </div>
       <div className="grid grid-cols-[1fr_2fr] gap-3">

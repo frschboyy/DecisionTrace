@@ -1,10 +1,11 @@
 import { ArrowRight, CircleCheck, GitCompareArrows, Link2Off, TriangleAlert } from 'lucide-react'
 import { useState } from 'react'
 import { Link, Navigate, useParams, useSearchParams } from 'react-router-dom'
-import { useDecision, useReviews, type Challenge, type Claim, type Decision, type ReviewActionName, type ReviewItem } from '../api'
+import { useDecision, useReassessment, useReviews, type Challenge, type Claim, type Decision, type ReviewActionName, type ReviewItem } from '../api'
 import { sourceHref, useInspector } from '../components/inspector-context'
 import { ACTION_META, ReviewDialog, pendingFor, type PendingAction } from '../components/ReviewDialog'
 import { EvidenceConcerns, FreshnessBadge, SupersededTag } from '../components/Maintenance'
+import { IntegrityWarning, RejectedList } from '../components/Reassessment'
 import {
   AckBadge, Button, Empty, EntityLink, ErrorState, Mono, RelationTag, ReviewStatus, SectionHeader, Skeleton, StatusBadge, WorkStatus, cx, fmtDate, fmtRelative,
 } from '../components/ui'
@@ -20,6 +21,23 @@ const REASON: Record<string, { label: string; tone: string }> = {
   review_due_soon: { label: 'Review due soon', tone: 'text-warn border-warn/40' },
   evidence_freshness: { label: 'Evidence needs re-check', tone: 'text-warn border-warn/40' },
   proposal_evidence: { label: "Proposal's evidence needs re-check", tone: 'text-warn border-warn/40' },
+  proposal_review_overdue: { label: "Proposal's review overdue", tone: 'text-bad border-bad/40' },
+  proposal_review_due_today: { label: "Proposal's review due today", tone: 'text-warn border-warn/40' },
+  proposal_review_due_soon: { label: "Proposal's review due soon", tone: 'text-warn border-warn/40' },
+  proposal_contradiction: { label: 'Evidence contradicts the proposal', tone: 'text-bad border-bad/40' },
+}
+
+/** Open work built on a rejected proposal: not a queue item (nothing about a decision changes), but a
+ *  reviewer working through the queue must see it. Kept apart from supersession reassessment. */
+function RejectedWork() {
+  const { data } = useReassessment()
+  if (!data || (!data.rejected?.length && !data.integrity?.length)) return null
+  return (
+    <section aria-label="Open work depending on a rejected proposal" className="space-y-2 border-t border-line px-3 py-3">
+      <IntegrityWarning data={data} />
+      <RejectedList items={data.rejected ?? []} />
+    </section>
+  )
 }
 
 export const KIND: Record<ReviewItem['kind'], { label: string; question: (id: string) => string }> = {
@@ -236,6 +254,12 @@ function Workspace({ item }: { item: ReviewItem }) {
           </div>
         )}
         {item.stewardship && <EvidenceConcerns concerns={item.stewardship.evidence_concerns} compact />}
+        {item.proposals.filter((p) => ['overdue', 'due_today', 'due_soon'].includes(p.stewardship?.schedule ?? '') || p.open_contradictions?.length).map((p) => (
+          <div key={`ps-${p.decision.id}`} className="rounded-md border border-dashed border-warn/45 px-4 py-2.5 text-xs text-fg-2">
+            Proposal <Mono>{p.decision.id}</Mono>{['overdue', 'due_today', 'due_soon'].includes(p.stewardship?.schedule ?? '') && <>: its own scheduled review on <span className="font-mono">{fmtDate(p.stewardship?.next_review_at)}</span> is <span className={p.stewardship?.schedule === 'overdue' ? 'text-bad' : 'text-warn'}>{p.stewardship?.schedule?.replace('_', ' ')}</span></>}
+            {p.open_contradictions?.length ? <>{'; '}unacknowledged contradicting evidence: <span className="font-mono text-bad">{p.open_contradictions.join(', ')}</span></> : null}. It is still a proposal, not in force.
+          </div>
+        ))}
 
         {!orphan && (
           <section aria-labelledby="challenges">
@@ -283,9 +307,12 @@ export default function ReviewsPage() {
   if (error) return <ErrorState error={error} />
   if (!data) return null
   if (!data.length) return (
-    <Empty icon={CircleCheck} title="Review queue is clear" className="h-full">
-      No accepted decision has unacknowledged contradicting evidence, no proposal is pending and none is orphaned. <Link className="text-accent" to="/history">See the history</Link> for past review actions.
-    </Empty>
+    <div className="h-full overflow-y-auto">
+      <Empty icon={CircleCheck} title="Review queue is clear">
+        No accepted decision has unacknowledged contradicting evidence, no proposal is pending and none is orphaned. <Link className="text-accent" to="/history">See the history</Link> for past review actions.
+      </Empty>
+      <div className="mx-auto max-w-2xl"><RejectedWork /></div>
+    </div>
   )
   const item = data.find((i) => i.decision.id === id || i.proposals.some((p) => p.decision.id === id))
   if (!item) return <Navigate to={`/reviews/${data[0].decision.id}${params.toString() ? `?${params}` : ''}`} replace />
@@ -294,9 +321,10 @@ export default function ReviewsPage() {
       <aside className="flex w-[280px] shrink-0 flex-col border-r border-line bg-s1 2xl:w-[300px]" aria-label="Review queue">
         <div className="border-b border-line px-4 py-3">
           <div className="text-sm font-semibold text-fg">Review queue</div>
-          <p className="mt-0.5 text-2xs text-fg-3">Derived from the graph: pending proposals, unacknowledged contradicting evidence, open reviews, orphaned proposals, due or overdue scheduled reviews, and supporting evidence that went stale or was superseded. Most urgent first: overdue reviews, then contradicting evidence, then proposals, then reviews due soon, then evidence to re-check.</p>
+          <p className="mt-0.5 text-2xs text-fg-3">Derived from the graph: pending proposals, unacknowledged contradicting evidence, open reviews, orphaned proposals, due or overdue scheduled reviews, and supporting evidence that went stale or was superseded. Most urgent first: overdue reviews, then contradicting evidence, then reviews due today, then due soon, then evidence to re-check, then proposals, then decisions under review.</p>
         </div>
-        <ul className="flex-1 overflow-y-auto">
+        <div className="flex-1 overflow-y-auto">
+        <ul>
           {data.map((r) => {
             const active = r === item
             return (
@@ -313,6 +341,8 @@ export default function ReviewsPage() {
             )
           })}
         </ul>
+        <RejectedWork />
+        </div>
       </aside>
       <Workspace key={item.id} item={item} />
     </div>

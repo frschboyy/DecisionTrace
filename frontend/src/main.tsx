@@ -6,7 +6,8 @@ import App from './App'
 import './index.css'
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { staleTime: 10_000, retry: (count, err) => (err as { status?: number }).status !== 404 && count < 3, refetchOnWindowFocus: false } },
+  defaultOptions: { queries: { staleTime: 10_000, // an HTTP error answer will not change on retry: show it at once instead of a lingering skeleton; retry only unreachable
+    retry: (count, err) => ((err as { status?: number }).status ?? 0) === 0 && count < 2, refetchOnWindowFocus: false } },
 })
 
 createRoot(document.getElementById('root')!).render(

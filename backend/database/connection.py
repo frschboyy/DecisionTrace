@@ -57,6 +57,11 @@ class Graph:
         rows = self.query(cypher, params)
         return rows[0] if rows else None
 
+    def read(self, fn: Callable[[], T]) -> T:
+        """Run a multi-query read as one unit on the worker thread, so no write can land between
+        its queries and the answer is consistent (a composite GET never mixes before and after)."""
+        return self._run(fn)
+
     def transaction(self, fn: Callable[["Graph"], T]) -> T:
         """Run ``fn(graph)`` atomically: one WAL commit, rollback on error."""
         def run() -> T:

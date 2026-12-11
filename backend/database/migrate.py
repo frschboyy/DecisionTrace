@@ -6,9 +6,11 @@ demo data; this exists so an existing store keeps working without a reset.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from backend.database.connection import Graph
 from backend.seed import data
-from backend.seed.seed import create_node, create_rel
+from backend.seed.seed import SEED_ISSUES_MARKER, create_node, create_rel
 
 # Evidence predating the observed/recorded split: the team had it when its source was published.
 _EVIDENCE_RECORDED_AT = """
@@ -53,15 +55,27 @@ def upgrade(graph: Graph) -> dict[str, int]:
                                         "to_state": to, "at": at, "action": action, "extra": {"from_state": frm},
                                         "reason": "Reconstructed from the SUPERSEDES edge when upgrading the store."})
                 created += 1
-        # Seed issues added after a store was created (e.g. ISS-398); existing issues are never touched.
-        issues = 0
-        for i in data.ISSUES:
-            if g.query("MATCH (n:Issue {id: $id}) RETURN n.id AS id", {"id": i["id"]}):
-                continue
-            create_node(g, "Issue", {k: v for k, v in i.items() if k not in ("decision", "component")})
-            create_rel(g, "Issue", i["id"], "DEPENDS_ON", "Decision", i["decision"])
-            create_rel(g, "Issue", i["id"], "IN_COMPONENT", "Component", i["component"])
-            issues += 1
-        return {"evidence_recorded_at": evidence, "supersession_events": created, "issues": issues}
+        # Seed issues added after a store was created (e.g. ISS-398). Runs at most once per store (the
+        # Migration marker records it), so an issue deleted later is never resurrected; an issue whose
+        # decision or component is missing is skipped and reported by /api/integrity, never forced.
+        added: list[str] = []
+        if not g.query("MATCH (m:Migration {id: $id}) RETURN m.id AS id", {"id": SEED_ISSUES_MARKER}):
+            skipped: list[str] = []
+            demo = any(g.query("MATCH (n:Issue {id: $id}) RETURN n.id AS id", {"id": i["id"]}) for i in data.ISSUES)
+            for i in data.ISSUES:
+                if g.query("MATCH (n:Issue {id: $id}) RETURN n.id AS id", {"id": i["id"]}):
+                    continue
+                if not (g.query("MATCH (d:Decision {id: $id}) RETURN d.id AS id", {"id": i["decision"]})
+                        and g.query("MATCH (c:Component {id: $id}) RETURN c.id AS id", {"id": i["component"]})):
+                    skipped += [i["id"]] if demo else []  # not the demo store: its issues are not ours to add
+                    continue
+                create_node(g, "Issue", {k: v for k, v in i.items() if k not in ("decision", "component")})
+                create_rel(g, "Issue", i["id"], "DEPENDS_ON", "Decision", i["decision"])
+                create_rel(g, "Issue", i["id"], "IN_COMPONENT", "Component", i["component"])
+                added.append(i["id"])
+            g.query("CREATE (:Migration {id: $id, applied_at: $at, added: $added, skipped: $skipped})",
+                    {"id": SEED_ISSUES_MARKER, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "added": added, "skipped": skipped})
+        return {"evidence_recorded_at": evidence, "supersession_events": created, "issues": len(added)}
 
     return graph.transaction(write)

@@ -12,7 +12,8 @@ ReviewAction = Literal["accept_proposal", "reject_proposal", "keep_under_review"
 
 
 class Open(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    # a malformed stored value (e.g. a number where a date belongs) is shown as text, not a 500
+    model_config = ConfigDict(extra="allow", coerce_numbers_to_str=True)
 
 
 # ----------------------------------------------------------------- entities
@@ -29,8 +30,8 @@ class Decision(Open):
     rationale: str
     owner: Optional[str] = None  # stores from older versions may have none
     status: DecisionStatus
-    status_changed_at: str
-    created_at: str
+    status_changed_at: Optional[str] = None  # missing in malformed data: shown as unknown, reported by /api/integrity
+    created_at: Optional[str] = None
 
 
 class DecisionListItem(Decision):
@@ -46,8 +47,8 @@ class StateEvent(Open):
     seq: int
     from_state: Optional[str] = None
     to_state: str
-    effective_at: str
-    recorded_at: str
+    effective_at: Optional[str] = None
+    recorded_at: Optional[str] = None
     actor: str
     reason: str
     origin: str
@@ -57,7 +58,7 @@ class EvidenceLink(Open):
     id: str
     excerpt: str
     observed_at: Optional[str] = None  # when the event or measurement happened; may be missing in legacy data
-    recorded_at: str  # when the team had it (source published / evidence recorded)
+    recorded_at: Optional[str] = None  # when the team had it (source published / evidence recorded)
     confidence: float
     review_status: str
     anchor: str

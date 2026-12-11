@@ -8,20 +8,20 @@ export type ReviewActionName = 'accept_proposal' | 'reject_proposal' | 'keep_und
 
 export interface Decision {
   id: string; title: string; summary: string; rationale: string; owner?: string | null
-  status: Status; status_changed_at: string; created_at: string; next_review_at?: string | null
+  status: Status; status_changed_at?: string | null; created_at?: string | null; next_review_at?: string | null
 }
 export interface Ref { id: string; name?: string | null; title?: string | null; status?: Status }
 export interface DecisionListItem extends Decision {
   components: Ref[]; claim_count: number; evidence_link_count: number; issue_count: number; needs_review: boolean
 }
 export interface StateEvent {
-  id: string; seq: number; from_state?: Status | null; to_state: Status; effective_at: string; recorded_at: string
+  id: string; seq: number; from_state?: Status | null; to_state: Status; effective_at?: string | null; recorded_at?: string | null
   actor: string; reason: string; origin: 'seed' | 'review'; action?: string
 }
 export interface SourceRef { id: string; title: string; kind: string; author?: string; published_at?: string }
 export interface Evidence {
   /** observed_at: when it happened; recorded_at: when the team had it (used for "known as of"). */
-  id: string; excerpt: string; observed_at?: string | null; recorded_at: string; confidence: number; review_status: string
+  id: string; excerpt: string; observed_at?: string | null; recorded_at?: string | null; confidence: number; review_status: string
   anchor: string; section: string; line_start: number; line_end: number; char_start?: number; char_end?: number
 }
 /** Age-based freshness from the source kind's policy. Says nothing about whether the evidence is right. */
@@ -74,6 +74,8 @@ export interface Challenge {
 export interface EvidenceConcern {
   evidence_id: string; claim_id: string; source: SourceRef; kind: 'stale' | 'due_soon' | 'superseded' | 'unverified' | 'unknown_age'
   since: string | null; needs_review: boolean; explanation: string
+  /** superseded evidence that is also past its freshness interval: both labels are shown */
+  also_stale?: boolean
   policy?: { source_kind: string; review_after_days: number; warn_days: number }
 }
 export interface Stewardship {
@@ -95,9 +97,15 @@ export interface Approver { name: string | null; basis: 'edge' | 'review_event' 
 export interface LineageTransition {
   from: string; to: string; state: string; rationale?: string; proposed_at?: string
   decided_at?: string | null; decided_by?: string | null; decision_reason?: string | null; approved_by?: Approver
+  /** pending only: the target is already superseded or rejected, so this proposal cannot be accepted as written */
+  orphaned?: boolean
 }
 export interface IntegrityProblem { kind: string; decisions: string[]; explanation: string }
-export interface Lineage { decisions: LineageDecision[]; transitions: LineageTransition[]; pending: LineageTransition[]; integrity: IntegrityProblem[] }
+export interface Lineage { decisions: LineageDecision[]; transitions: LineageTransition[]; pending: LineageTransition[]; rejected: LineageTransition[]; integrity: IntegrityProblem[] }
+export interface IntegrityReport {
+  ok: boolean; checked_at: string; errors: number; warnings: number; summary: Record<string, number>
+  problems: { kind: string; severity: 'error' | 'warning'; entities: string[]; explanation: string }[]
+}
 
 export interface ReviewItem {
   id: string
@@ -119,6 +127,9 @@ export interface ReviewItem {
     claims: Claim[]
     differences: { subject: string; existing_claim: { id: string; text: string } | null; proposal_claim: { id: string; text: string } }[]
     evidence_concerns: EvidenceConcern[]
+    /** the proposal's own review schedule and unacknowledged contradicting evidence */
+    stewardship?: Stewardship | null
+    open_contradictions?: string[]
   }[]
   challenges: Challenge[]
   stewardship?: Stewardship
@@ -273,6 +284,7 @@ export const useTimeline = (asOf?: string) =>
   useQuery({ queryKey: ['history', asOf ?? null], queryFn: () => request<Timeline>(`/history${qs({ as_of: asOf })}`), placeholderData: (prev) => prev })
 export const useReassessment = (decisionId?: string) =>
   useQuery({ queryKey: ['reassessment', decisionId ?? null], queryFn: () => request<Reassessment>(`/reassessment${qs({ decision_id: decisionId })}`) })
+export const useIntegrity = () => useQuery({ queryKey: ['integrity'], queryFn: () => request<IntegrityReport>('/integrity') })
 export const useSearch = (q: string) =>
   useQuery({ queryKey: ['search', q], queryFn: () => request<SearchHit[]>(`/search${qs({ q })}`), enabled: q.trim().length > 0, placeholderData: (prev) => prev })
 

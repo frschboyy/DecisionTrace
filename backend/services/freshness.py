@@ -89,7 +89,9 @@ def decision_concerns(claims: list[dict], last_assessed_at: str | None) -> list[
             ref = {"evidence_id": e["id"], "claim_id": claim["id"], "source": e["source"]}
             sup, fresh = e.get("supersession"), e.get("freshness") or {}
             if sup:
-                out.append({**ref, "kind": "superseded", "since": sup["superseded_at"], "needs_review": sup["superseded_at"] > since,
+                # superseded and stale are different facts: keep both visible
+                out.append({**ref, "kind": "superseded", "also_stale": fresh.get("state") == "stale",
+                            "since": sup["superseded_at"], "needs_review": sup["superseded_at"] > since,
                             "explanation": f"{e['id']} was marked superseded by {sup['superseded_by']}"
                                            + (f" (replaced by {sup['replacement_id']})" if sup["replacement_id"] else "")
                                            + f": {sup['reason']}"})
@@ -103,6 +105,6 @@ def decision_concerns(claims: list[dict], last_assessed_at: str | None) -> list[
                 out.append({**ref, "kind": "unknown_age", "since": None, "needs_review": False,
                             "explanation": f"{e['id']}: {fresh['explanation']}"})
             if e.get("review_status") == "needs_review":
-                out.append({**ref, "kind": "unverified", "since": e["recorded_at"], "needs_review": False,
+                out.append({**ref, "kind": "unverified", "since": e.get("recorded_at"), "needs_review": False,
                             "explanation": f"{e['id']} has not been verified against its source yet."})
     return out

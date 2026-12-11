@@ -13,6 +13,8 @@ from backend.services.review import ReviewService, group_claims
 
 OPEN_ISSUE = {"open"}
 OPEN_PR = {"open", "draft"}
+NOT_IN_FORCE = {"proposed", "rejected", "superseded"}
+LINEAGE_LIMIT = 12  # same bound family as the *1..6 traversals
 
 
 def node_title(label: str, props: dict) -> str:
@@ -99,8 +101,7 @@ class ExplorerService:
             "claims": claims,
             "stewardship": self.reviews.stewardship(decision, history, claims),
             "lineage": self.lineage(decision_id),
-            "supersessions": {**self.repo.supersessions(decision_id),
-                              "in_force": self.repo.in_force(decision_id) if decision["status"] == "superseded" else None},
+            "supersessions": {**self.repo.supersessions(decision_id), "in_force": self._in_force(decision)},
             "history": history,
             "impact": impact,
             "review": self.reviews.item_for(decision_id),
@@ -109,6 +110,14 @@ class ExplorerService:
             "available_actions": [a for a, why in checks if why is None],
             "unavailable_actions": {a: why for a, why in checks if why is not None and decision["status"] not in ("superseded", "rejected")},
         }
+
+    def _in_force(self, decision: dict) -> dict | None:
+        """The decision now in force on a superseded decision's line, or None when the line's head was
+        never accepted (an integrity error, reported by /api/integrity): never name a proposal."""
+        if decision["status"] != "superseded":
+            return None
+        head = self.repo.in_force(decision["id"])
+        return head if head and head["head"]["status"] not in NOT_IN_FORCE else None
 
     # ----------------------------------------------------------------- impact
     def impact(self, decision_id: str) -> dict | None:
@@ -173,6 +182,8 @@ class ExplorerService:
         historical: dict[tuple[str, str], dict] = {}
         for r in self.repo.superseded_dependencies(decision_id):
             issue, old, head = r["issue"], r["old_decision"], r["successor"]
+            if head["status"] in NOT_IN_FORCE:
+                continue  # the chain ends in a decision that was never accepted: an integrity error, not a successor
             key = (issue["id"], old["id"])
             bucket = items if issue["status"] in OPEN_ISSUE else historical
             if key in bucket and len(bucket[key]["chain"]) <= len(r["chain"]):
@@ -248,6 +259,8 @@ class ExplorerService:
         seen, frontier = {decision_id}, [decision_id]
         transitions: dict[tuple, dict] = {}
         pending: dict[tuple, dict] = {}
+        rejected: dict[tuple, dict] = {}
+        truncated = False
         while frontier:
             did = frontier.pop()
             sup = self.repo.supersessions(did)
@@ -258,12 +271,19 @@ class ExplorerService:
                     entry = {"from": newer, "to": older, **{k: edge.get(k) for k in (
                         "state", "rationale", "proposed_at", "decided_at", "decided_by", "decision_reason")}}
                     if edge["state"] == "proposed":
+                        target_status = (r["decision"] if direction == "out" else self.repo.get_decision(did)["decision"])["status"]
+                        entry["orphaned"] = target_status in ("superseded", "rejected")
                         pending[(newer, older)] = entry
+                    elif edge["state"] == "rejected":
+                        rejected[(newer, older)] = entry
                     elif edge["state"] == "approved":
                         transitions[(newer, older)] = entry
-                        if other not in seen and len(seen) < 12:  # same bound family as the *1..6 traversals
-                            seen.add(other)
-                            frontier.append(other)
+                        if other not in seen:
+                            if len(seen) < LINEAGE_LIMIT:
+                                seen.add(other)
+                                frontier.append(other)
+                            else:
+                                truncated = True
         transitions = {k: t for k, t in transitions.items() if t["from"] in seen and t["to"] in seen}
         replaces = {d: sorted(t["to"] for t in transitions.values() if t["from"] == d) for d in seen}
         replaced_by = {d: sorted(t["from"] for t in transitions.values() if t["to"] == d) for d in seen}
@@ -275,6 +295,9 @@ class ExplorerService:
                       "explanation": f"{d} has {len(replaced_by[d])} approved successors ({', '.join(replaced_by[d])}); "
                                      f"a decision should be replaced by at most one."}
                      for d in sorted(seen) if len(replaced_by[d]) > 1]
+        if truncated:
+            problems.append({"kind": "truncated", "decisions": [],
+                             "explanation": f"Lineage limited to {LINEAGE_LIMIT} decisions; older or newer decisions on this line are not shown."})
 
         line = _reachable(decision_id, replaces) | _reachable(decision_id, replaced_by)
         decisions = []
@@ -292,6 +315,8 @@ class ExplorerService:
                 "transitions": sorted(transitions.values(), key=lambda t: (t["decided_at"] or "", t["from"], t["to"])),
                 "pending": sorted((p for p in pending.values() if p["from"] in line or p["to"] in line),
                                   key=lambda t: (t["proposed_at"] or "", t["from"])),
+                "rejected": sorted((p for p in rejected.values() if p["from"] in line or p["to"] in line),
+                                   key=lambda t: (t["decided_at"] or "", t["from"])),
                 "integrity": problems}
 
     def _approver(self, t: dict) -> dict:
@@ -305,9 +330,11 @@ class ExplorerService:
             if (e.get("kind") == "supersession" and e.get("edge_to") == t["to"] and e.get("to_state") == "approved"
                     and e.get("origin") != "migration" and e.get("actor")):
                 return {"name": e["actor"], "basis": "review_event", "event_id": e["id"]}
+        if not t.get("decided_at"):  # nothing ties a state event to this approval: do not guess
+            return {"name": None, "basis": "unknown", "event_id": None}
         for e in self.repo.decision_events(t["to"]):
             if (e.get("to_state") == "superseded" and e.get("origin") != "migration" and e.get("actor")
-                    and (not t.get("decided_at") or e["effective_at"] == t["decided_at"])):
+                    and e.get("effective_at") == t["decided_at"]):
                 return {"name": e["actor"], "basis": "state_event", "event_id": e["id"]}
         return {"name": None, "basis": "unknown", "event_id": None}
 
@@ -387,7 +414,7 @@ class ExplorerService:
         integrity = "missing" if text is None else (
             "verified" if hashlib.sha256(text.encode()).hexdigest() == src["content_hash"] else "modified")
         now = now_iso()
-        evidence = [{**r["evidence"], "links": r["links"], "freshness": evidence_freshness(r["evidence"], src["kind"], now),
+        evidence = [{**r["evidence"], "links": r["links"], "freshness": evidence_freshness(r["evidence"], src.get("kind"), now),
                      "supersession": supersession(r["evidence"])} for r in self.repo.source_evidence(source_id)]
         return {"source": src, "lines": text.splitlines() if text else [], "integrity": integrity, "evidence": evidence}
 
@@ -397,10 +424,10 @@ class ExplorerService:
         statuses = [r["decision"]["status"] for r in decisions]
         reviews = self.reviews.items()
         events = self.repo.all_events()
-        activity = [{"kind": "state_event", "at": r["event"]["effective_at"], "decision": r["decision"], "event": r["event"]}
+        activity = [{"kind": "state_event", "at": r["event"].get("effective_at") or "", "decision": r["decision"], "event": r["event"]}
                     for r in events]
         for c in self.repo.challenges():
-            activity.append({"kind": "evidence", "at": c["evidence"]["recorded_at"], "decision": {"id": c["decision_id"]},
+            activity.append({"kind": "evidence", "at": c["evidence"].get("recorded_at") or "", "decision": {"id": c["decision_id"]},
                              "evidence": c["evidence"], "relation": c["relation"], "claim": c["claim"], "source": c["source"]})
         titles = {r["decision"]["id"]: r["decision"]["title"] for r in decisions}
         for a in activity:
@@ -427,7 +454,7 @@ class ExplorerService:
                 for c in r["components"]:
                     components[c["id"]]["needs_review"] = True
         for comp in components.values():
-            comp["last_change"] = max((a["at"] for a in activity if a["kind"] == "state_event"
+            comp["last_change"] = max((a["at"] for a in activity if a["kind"] == "state_event" and a["at"]
                                        and a["decision"]["id"] in {d["id"] for d in comp["decisions"]}), default=None)
 
         return {

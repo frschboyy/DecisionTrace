@@ -1,5 +1,5 @@
 import { ArrowRight, GitCompareArrows, Inbox, Network, Radar, Search, TriangleAlert, X } from 'lucide-react'
-import { useReassessment, type ReviewEvent, type StateEvent } from '../api'
+import { useIntegrity, useReassessment, type IntegrityReport, type ReviewEvent, type StateEvent } from '../api'
 import { useMemo, useState } from 'react'
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useDecision, useDecisions, useOverview, type Claim, type DecisionDetail, type Relation } from '../api'
@@ -10,7 +10,7 @@ import {
 } from '../components/Maintenance'
 import {
   AckBadge, Button, Confidence, EntityLink, Empty, ErrorState, Mono, RelationTag, ReviewStatus, SectionHeader, Skeleton, STATUS, StatusBadge,
-  WorkStatus, cx, fmtDate, fmtDateTime,
+  WorkStatus, statusHint, cx, fmtDate, fmtDateTime,
 } from '../components/ui'
 
 const STATUS_FILTERS = [
@@ -97,7 +97,22 @@ function DecisionList({ selected }: { selected?: string }) {
 }
 
 // ------------------------------------------------------------------ detail parts
-function SupersessionBanner({ detail }: { detail: DecisionDetail }) {
+type IntegrityProblems = IntegrityReport['problems']
+
+/** Integrity errors that involve this decision: while they stand, the app must not give a confident answer. */
+function IntegrityBanner({ problems }: { problems: IntegrityProblems }) {
+  if (!problems.length) return null
+  return (
+    <div role="alert" className="flex gap-2 rounded-md border border-bad/40 bg-bad/5 px-4 py-2.5 text-xs text-fg-2">
+      <TriangleAlert size={14} className="mt-0.5 shrink-0 text-bad" />
+      <div><span className="font-semibold text-bad">Integrity problem.</span> The recorded supersessions involving this decision are inconsistent, so which decision is in force cannot be stated reliably until the data is corrected.
+        <ul className="mt-1 list-disc pl-4">{problems.map((p) => <li key={p.kind + p.entities.join()}>{p.explanation}</li>)}</ul>
+      </div>
+    </div>
+  )
+}
+
+function SupersessionBanner({ detail, problems }: { detail: DecisionDetail; problems: IntegrityProblems }) {
   const { data: reassessment } = useReassessment(detail.decision.status === 'superseded' ? detail.decision.id : '__none__')
   const reassess = detail.decision.status === 'superseded' ? reassessment?.items : undefined
   const { incoming, outgoing } = detail.supersessions
@@ -108,11 +123,17 @@ function SupersessionBanner({ detail }: { detail: DecisionDetail }) {
         <GitCompareArrows size={16} className="mt-0.5 shrink-0 text-warn" />
         <div className="min-w-[260px] flex-1 text-sm">
           <div className="text-fg"><EntityLink id={s.decision.id} label="Decision" title={s.decision.title} /> proposes to supersede this decision.</div>
-          <div className="mt-0.5 text-xs text-fg-2">The proposal has <strong className="text-warn">not been approved</strong>. This decision remains <strong style={{ color: STATUS[detail.decision.status].color }}>{STATUS[detail.decision.status].label.toLowerCase()}</strong> and in force until a reviewer accepts the replacement.</div>
+          <div className="mt-0.5 text-xs text-fg-2">The proposal has <strong className="text-warn">not been approved</strong>. This decision remains <strong className="text-ok">in force</strong>{detail.decision.status !== 'accepted' && <> (currently <span style={{ color: STATUS[detail.decision.status].color }}>{STATUS[detail.decision.status].label.toLowerCase()}</span>)</>} until a reviewer accepts the replacement.</div>
         </div>
         <Link to={`/reviews/${detail.decision.id}`} className="ml-auto shrink-0"><Button size="sm">Compare <ArrowRight size={12} /></Button></Link>
       </div>)
     else if (s.edge.state === 'approved') banners.push(
+      problems.length ? (
+        <div key={`in-${s.decision.id}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-bad/40 bg-s2 px-4 py-3 text-sm text-fg-2">
+          <StatusBadge status="superseded" /> Recorded as superseded by <EntityLink id={s.decision.id} label="Decision" title={s.decision.title} />
+          <span className="text-xs text-bad">(integrity problem: {problems.map((p) => p.kind.replaceAll('_', ' ')).join(', ')})</span>
+        </div>
+      ) :
       <div key={`in-${s.decision.id}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-line bg-s2 px-4 py-3 text-sm text-fg-2">
         <StatusBadge status="superseded" /> Superseded by <EntityLink id={s.decision.id} label="Decision" title={s.decision.title} /> on <Mono>{fmtDate(s.edge.decided_at)}</Mono>
         {(() => {
@@ -222,7 +243,7 @@ type Entry = { kind: 'state'; e: StateEvent } | { kind: 'review'; e: ReviewEvent
 function Rail({ detail, inline }: { detail: DecisionDetail; inline?: boolean }) {
   const imp = detail.impact
   const entries: Entry[] = [...detail.history.map((e) => ({ kind: 'state' as const, e })), ...detail.review_events.map((e) => ({ kind: 'review' as const, e }))]
-    .sort((a, b) => a.e.effective_at.localeCompare(b.e.effective_at) || a.e.seq - b.e.seq)
+    .sort((a, b) => (a.e.effective_at ?? '').localeCompare(b.e.effective_at ?? '') || a.e.seq - b.e.seq)
   return (
     <aside className={inline ? 'grid grid-cols-2 gap-6 border-t border-line px-8 py-6 2xl:hidden' : 'hidden w-[320px] shrink-0 space-y-6 overflow-y-auto border-l border-line bg-s1 px-4 py-5 2xl:block'} aria-label="Downstream and history">
       <section>
@@ -287,21 +308,25 @@ function Rail({ detail, inline }: { detail: DecisionDetail; inline?: boolean }) 
 
 /** One line summarising everything that needs a person, each item jumping to its details further down,
  *  so the rationale and claims are not pushed below the fold by a stack of banners. */
-function NeedsAttention({ detail }: { detail: DecisionDetail }) {
+function NeedsAttention({ detail, problems }: { detail: DecisionDetail; problems: IntegrityProblems }) {
   const { incoming, outgoing } = detail.supersessions
   const s = detail.stewardship
   const items: { key: string; text: string; tone: string; target: string }[] = []
   const proposed = incoming.filter((x) => x.edge.state === 'proposed').map((x) => x.decision.id)
   if (proposed.length) items.push({ key: 'proposed', text: `${proposed.join(', ')} proposed as replacement (not approved)`, tone: 'text-warn', target: 'attention' })
   const replaced = incoming.find((x) => x.edge.state === 'approved')
-  if (replaced) items.push({ key: 'superseded', text: `Superseded by ${replaced.decision.id}`, tone: 'text-fg-2', target: 'attention' })
+  if (replaced) items.push(problems.length
+    ? { key: 'superseded', text: `Recorded as superseded by ${replaced.decision.id} (integrity problem)`, tone: 'text-bad', target: 'attention' }
+    : { key: 'superseded', text: `Superseded by ${replaced.decision.id}`, tone: 'text-fg-2', target: 'attention' })
   if (outgoing.some((x) => x.edge.state === 'proposed')) items.push({ key: 'proposal', text: 'A proposal, not in force', tone: 'text-warn', target: 'attention' })
   const contra = detail.review?.decision.id === detail.decision.id ? detail.review.challenges.filter((c) => c.relation === 'CONTRADICTS' && c.unreviewed).length : 0
   if (contra) items.push({ key: 'contra', text: `${contra} unacknowledged contradicting evidence`, tone: 'text-bad', target: 'attention' })
   if (s.schedule === 'overdue' || s.schedule === 'due_today') items.push({ key: 'schedule', text: `Scheduled review ${s.schedule === 'overdue' ? 'overdue' : 'due today'}`, tone: s.schedule === 'overdue' ? 'text-bad' : 'text-warn', target: 'attention' })
-  const recheck = new Set(s.evidence_concerns.filter((c) => c.needs_review).map((c) => c.evidence_id))
-  if (recheck.size) items.push({ key: 'evidence', text: `${recheck.size} supporting evidence to re-check (${[...recheck].join(', ')})`, tone: 'text-warn', target: 'evidence-concerns' })
-  if (detail.lineage.integrity.length) items.push({ key: 'integrity', text: `${detail.lineage.integrity.length} lineage integrity problem${detail.lineage.integrity.length > 1 ? 's' : ''}`, tone: 'text-bad', target: 'lineage-chain' })
+  const recheck = [...new Map(s.evidence_concerns.filter((c) => c.needs_review).map((c) => [c.evidence_id,
+    `${c.evidence_id} ${c.kind === 'due_soon' ? 're-check due' : c.kind}${c.also_stale ? ' + stale' : ''}${c.policy ? ` · ${c.policy.source_kind} ${c.policy.review_after_days} d` : ''}`])).values()]
+  if (recheck.length) items.push({ key: 'evidence', text: `Supporting evidence to re-check: ${recheck.join('; ')}`, tone: 'text-warn', target: 'evidence-concerns' })
+  const lineageProblems = detail.lineage.integrity.filter((p) => p.kind !== 'truncated')
+  if (lineageProblems.length) items.push({ key: 'integrity', text: `${lineageProblems.length} lineage integrity problem${lineageProblems.length > 1 ? 's' : ''}`, tone: 'text-bad', target: 'lineage-chain' })
   if (!items.length) return null
   const jump = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   return (
@@ -314,6 +339,7 @@ function NeedsAttention({ detail }: { detail: DecisionDetail }) {
 
 function DecisionDetailView({ id }: { id: string }) {
   const { data, isLoading, error } = useDecision(id)
+  const { data: integrity } = useIntegrity()
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [editing, setEditing] = useState(false)
   const navigate = useNavigate()
@@ -322,6 +348,9 @@ function DecisionDetailView({ id }: { id: string }) {
   if (error) return <div className="flex-1"><ErrorState error={error} /></div>
   if (!data) return null
   const d = data.decision
+  const problems = (integrity?.problems ?? []).filter((p) => p.severity === 'error' && p.entities.includes(d.id))
+  const openIssues = data.impact.issues.filter((i) => i.open)
+  const openPrs = data.impact.pull_requests.filter((p) => p.open)
   return (
     <div className="flex min-w-0 flex-1">
       <div className="min-w-0 flex-1 overflow-y-auto">
@@ -329,7 +358,7 @@ function DecisionDetailView({ id }: { id: string }) {
           <div className="flex items-center gap-2.5">
             <Mono className="text-sm text-fg-2">{d.id}</Mono>
             <StatusBadge status={d.status} />
-            <span className="text-xs text-fg-3">{STATUS[d.status].hint}</span>
+            <span className="text-xs text-fg-3">{statusHint(d.status, data.review_role)}</span>
             {data.review_role !== 'closed' && <span className="rounded border border-line px-1.5 py-px text-2xs text-fg-3" title={data.review_role === 'proposal' ? 'Proposes a new or replacement decision; can be accepted or rejected.' : 'An accepted decision; it can be reconsidered, contested or reaffirmed, not accepted as a proposal.'}>{data.review_role === 'proposal' ? 'Proposal' : 'Existing decision'}</span>}
           </div>
           <h1 className="mt-2 text-xl font-semibold tracking-[-0.01em] text-fg">{d.title}</h1>
@@ -338,6 +367,7 @@ function DecisionDetailView({ id }: { id: string }) {
             <StewardshipFields detail={data} />
             <div><dt className="text-fg-4">Created</dt><dd className="mt-0.5 font-mono text-fg-2">{fmtDate(d.created_at)}</dd></div>
             <div><dt className="text-fg-4">Status since</dt><dd className="mt-0.5 font-mono text-fg-2">{fmtDate(d.status_changed_at)}</dd></div>
+            {(openIssues.length > 0 || openPrs.length > 0) && <div><dt className="text-fg-4">Open work depending on it</dt><dd className="mt-0.5 flex gap-3">{[...openIssues.map((i) => <EntityLink key={i.id} id={i.id} label="Issue" showTitle={false} className="text-xs" />), ...openPrs.map((p) => <EntityLink key={p.id} id={p.id} label="PullRequest" showTitle={false} className="text-xs" />)]}</dd></div>}
             <div><dt className="text-fg-4">Components</dt><dd className="mt-0.5 flex gap-3">{data.components.map((c) => <EntityLink key={c.id} id={c.id} label="Component" title={c.name} className="text-xs" />)}</dd></div>
           </dl>
           <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2">
@@ -358,7 +388,8 @@ function DecisionDetailView({ id }: { id: string }) {
           </div>
         </header>
         <div className="space-y-7 px-8 py-6">
-          <NeedsAttention detail={data} />
+          <IntegrityBanner problems={problems} />
+          <NeedsAttention detail={data} problems={problems} />
           <section aria-labelledby="rationale">
             <SectionHeader id="rationale" title="Rationale" />
             <p className="mt-1 max-w-3xl text-[14px] leading-relaxed text-fg">{d.rationale}</p>
@@ -373,7 +404,7 @@ function DecisionDetailView({ id }: { id: string }) {
             </div>
           </section>
           <div id="attention" className="scroll-mt-4 space-y-2">
-            <SupersessionBanner detail={data} />
+            <SupersessionBanner detail={data} problems={problems} />
             <EvidenceConcerns concerns={data.stewardship.evidence_concerns} />
           </div>
           <LineageView lineage={data.lineage} current={d.id} />

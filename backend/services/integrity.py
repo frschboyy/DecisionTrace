@@ -12,6 +12,7 @@ from backend.services.freshness import _dt
 from backend.services.history import now_iso
 
 TERMINAL = {"superseded", "rejected"}
+EDGE_STATES = {"proposed", "approved", "rejected"}
 
 
 def _problem(kind: str, severity: str, entities: list[str], explanation: str) -> dict:
@@ -22,6 +23,20 @@ def check(inputs: dict, now: str) -> list[dict]:
     problems: list[dict] = []
     approved = [r for r in inputs["supersessions"] if r["edge"].get("state") == "approved"]
     status = {d["id"]: d["status"] for d in inputs["decisions"]}
+
+    for r in inputs["supersessions"]:
+        pair, state = [r["from_id"], r["to_id"]], r["edge"].get("state")
+        if r["from_id"] == r["to_id"]:
+            problems.append(_problem("self_supersession", "error", [r["from_id"]],
+                                     f"{r['from_id']} has a SUPERSEDES edge to itself; a decision cannot replace itself."))
+        if state not in EDGE_STATES:
+            problems.append(_problem("invalid_edge_state", "error", pair,
+                                     f"The supersession {r['from_id']} -> {r['to_id']} has state {state!r}; it must be one of "
+                                     f"proposed, approved or rejected, so it is ignored everywhere until corrected."))
+        if state == "approved" and r["from_status"] in ("proposed", "rejected"):
+            problems.append(_problem("approved_successor_not_in_force", "error", pair,
+                                     f"{r['from_id']} is recorded as the approved successor of {r['to_id']}, but {r['from_id']} is "
+                                     f"{r['from_status']}, never accepted. Nothing on this line can be named as in force until corrected."))
 
     # cycles: a decision reachable from itself along approved edges (newer -> older)
     older: dict[str, set[str]] = {}
@@ -73,7 +88,7 @@ def check(inputs: dict, now: str) -> list[dict]:
             problems.append(_problem("missing_timestamp", "warning", pair,
                                      f"The {e['state']} supersession {r['from_id']} -> {r['to_id']} has no decided_at."))
         if not e.get("proposed_at"):
-            problems.append(_problem("missing_timestamp", "warning", pair,
+            problems.append(_problem("missing_timestamp", "error", pair,
                                      f"The supersession {r['from_id']} -> {r['to_id']} has no proposed_at."))
         elif e.get("decided_at") and e["decided_at"] < e["proposed_at"]:
             problems.append(_problem("timestamp_order", "warning", pair,
@@ -83,7 +98,8 @@ def check(inputs: dict, now: str) -> list[dict]:
     for d in inputs["decisions"]:
         missing = [k for k in ("created_at", "status_changed_at") if not d.get(k)]
         if missing:
-            problems.append(_problem("missing_timestamp", "warning", [d["id"]], f"{d['id']} has no {' or '.join(missing)}."))
+            problems.append(_problem("missing_timestamp", "error", [d["id"]],
+                                     f"{d['id']} has no {' or '.join(missing)}; its review baseline and history are incomplete."))
 
     at = _dt(now)
     for ev in inputs["evidence"]:
@@ -94,10 +110,25 @@ def check(inputs: dict, now: str) -> list[dict]:
                                      f"{ev['id']} has {what}; its age cannot be judged (shown as 'age unknown')."))
         elif observed > at:
             problems.append(_problem("timestamp_order", "warning", [ev["id"]],
-                                     f"{ev['id']} was observed in the future ({ev['observed_at'][:10]})."))
+                                     f"{ev['id']} was observed in the future ({str(ev['observed_at'])[:10]})."))
         if not ev.get("recorded_at"):
-            problems.append(_problem("missing_timestamp", "warning", [ev["id"]],
-                                     f"{ev['id']} has no recorded_at; 'known as of' views cannot place it."))
+            problems.append(_problem("missing_timestamp", "error", [ev["id"]],
+                                     f"{ev['id']} has no recorded_at, so it is never counted as new contradicting evidence and "
+                                     f"'known as of' views cannot place it."))
+    for se in inputs.get("state_events", []):
+        if not se.get("effective_at"):
+            problems.append(_problem("missing_timestamp", "error", [se["decision_id"], se["id"]],
+                                     f"State event {se['id']} of {se['decision_id']} has no effective_at; it is left out of "
+                                     f"status history, assessments and 'as of' views."))
+    for m in inputs.get("migrations", []):
+        for iid in m.get("skipped") or []:
+            problems.append(_problem("seed_issue_skipped", "warning", [iid],
+                                     f"The demo issue {iid} was not added when upgrading this store, because the decision or "
+                                     f"component it belongs to does not exist."))
+    for src in inputs.get("sources", []):
+        if not src.get("kind"):
+            problems.append(_problem("missing_source_kind", "warning", [src["id"]],
+                                     f"Source {src['id']} has no kind, so no freshness policy applies to its evidence."))
     return problems
 
 

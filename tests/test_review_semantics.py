@@ -268,6 +268,7 @@ def test_upgrade_keeps_an_older_store_working(db_path):
         g.query("MATCH (e:Evidence) REMOVE e.recorded_at")
         g.query("MATCH (e:ReviewEvent) DETACH DELETE e")
         g.query("MATCH (i:Issue {id: 'ISS-398'}) DETACH DELETE i")  # added to the seed later
+        g.query("MATCH (m:Migration) DELETE m")  # older stores predate the upgrade marker
     finally:
         g.close()
     with TestClient(create_app(db_path)) as c:

@@ -8,19 +8,20 @@ import {
 import { ActorName, reviewEventSummary } from '../components/Maintenance'
 
 const DAY = 86_400_000
-const toDay = (iso: string) => iso.slice(0, 10)
+const toDay = (iso?: string | null) => (iso ?? '').slice(0, 10)
 
 /** Swimlanes: one row per decision, state segments drawn from its events. */
 function Lanes({ data, asOf, onPick, highlight }: { data: Timeline; asOf: string | null; onPick: (day: string) => void; highlight: string | null }) {
   const { start, end, lanes } = useMemo(() => {
-    const times = data.events.map((e) => Date.parse(e.effective_at))
+    const dated = data.events.filter((e): e is typeof e & { effective_at: string } => !!e.effective_at)  // undatable events cannot be placed on a timeline
+    const times = dated.map((e) => Date.parse(e.effective_at))
     const start = Math.min(...times) - 20 * DAY
     const end = Math.max(Date.now(), ...times) + 10 * DAY
     const byDec = new Map<string, Timeline['events']>()
-    data.events.forEach((e) => byDec.set(e.decision_id, [...(byDec.get(e.decision_id) ?? []), e]))
+    dated.forEach((e) => byDec.set(e.decision_id, [...(byDec.get(e.decision_id) ?? []), e]))
     const lanes = data.decisions.map((d) => {
       const evs = byDec.get(d.decision_id) ?? []
-      const segs = evs.map((e, i) => ({ from: Date.parse(e.effective_at), to: i + 1 < evs.length ? Date.parse(evs[i + 1].effective_at) : end, state: e.to_state, ev: e }))
+      const segs = evs.map((e, i) => ({ from: Date.parse(e.effective_at!), to: i + 1 < evs.length ? Date.parse(evs[i + 1].effective_at!) : end, state: e.to_state, ev: e }))
       return { d, segs }
     })
     return { start, end, lanes }
@@ -87,7 +88,7 @@ export default function HistoryPage() {
   const { data, isLoading, error, isFetching } = useTimeline(asOfParam)
   const setAsOf = (v: string | null) => { const p = new URLSearchParams(params); if (v) p.set('as_of', v); else p.delete('as_of'); setParams(p, { replace: true }) }
   // Every date with a recorded change (status or supersession), oldest first: nothing older is hidden.
-  const keyDates = useMemo(() => [...new Set([...(data?.events ?? []), ...(data?.review_events ?? [])].map((e) => toDay(e.effective_at)))].sort(), [data])
+  const keyDates = useMemo(() => [...new Set([...(data?.events ?? []), ...(data?.review_events ?? [])].map((e) => toDay(e.effective_at)).filter(Boolean))].sort(), [data])
   const current = asOfParam ? keyDates.findIndex((d) => d >= asOfParam) : keyDates.length
   const step = (dir: -1 | 1) => {
     const i = dir < 0 ? (asOfParam ? keyDates.filter((d) => d < asOfParam).length - 1 : keyDates.length - 1) : (asOfParam ? keyDates.findIndex((d) => d > asOfParam) : -1)
@@ -132,7 +133,7 @@ export default function HistoryPage() {
       {data && (
         <div className={cx('space-y-7 px-8 py-6 transition-opacity', isFetching && 'opacity-70')}>
           <Lanes data={data} asOf={data.as_of} onPick={setAsOf} highlight={highlight} />
-          <div className="grid grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] gap-8">
+          <div className="space-y-7">
             <section aria-labelledby="state">
               <SectionHeader id="state" title={data.as_of ? `Decision status as of ${fmtDate(data.as_of)}` : 'Current decision status'} />
               <div className="mt-1 overflow-hidden rounded-lg border border-line">
@@ -161,29 +162,32 @@ export default function HistoryPage() {
               <SectionHeader id="log" title="Status events" count={data.events.length}>
                 <span className="font-mono text-2xs text-fg-4">append-only</span>
               </SectionHeader>
-              <ol className="mt-1 space-y-px">
+              <div className="mt-1 overflow-hidden rounded-lg border border-line">
+              <div className="grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_164px] gap-4 bg-s1 px-3 py-2 text-left text-2xs uppercase tracking-[0.08em] text-fg-4">
+                <span>Event</span><span>Status</span><span>What changed</span><span>Who and why</span><span>When</span>
+              </div>
+              <ol className="divide-y divide-line">
                 {[...data.events].reverse().map((e, i, arr) => {
                   const marker = data.as_of && !e.after_as_of && (i === 0 || arr[i - 1].after_as_of)
                   return (
                     <li key={e.id}>
                       {marker && (
-                        <div className="my-2 flex items-center gap-2 font-mono text-2xs text-accent"><span className="h-px flex-1 bg-accent/50" />as of {fmtDate(data.as_of)}<span className="h-px flex-1 bg-accent/50" /></div>
+                        <div className="flex items-center gap-2 bg-s1 px-3 py-1 font-mono text-2xs text-accent"><span className="h-px flex-1 bg-accent/50" />as of {fmtDate(data.as_of)}<span className="h-px flex-1 bg-accent/50" /></div>
                       )}
-                      <div className={cx('grid grid-cols-[64px_100px_1fr] gap-3 rounded-md px-3 py-2', e.after_as_of ? 'opacity-35' : 'hover:bg-s2', highlight === e.decision_id && !e.after_as_of && 'bg-s2')}>
+                      <div className={cx('grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_164px] items-start gap-4 px-3 py-2.5', e.after_as_of ? 'opacity-35' : 'hover:bg-s2', highlight === e.decision_id && !e.after_as_of && 'bg-s2')}>
                         <Mono className="pt-0.5 text-2xs">{e.id}</Mono>
                         <div><StatusBadge status={e.to_state} size="xs" /></div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-xs"><EntityLink id={e.decision_id} label="Decision" showTitle={false} />
-                            <span className="text-fg-3">{e.from_state ? `${STATUS[e.from_state].label} → ${STATUS[e.to_state].label}` : 'created'}</span>
-                            <span className="ml-auto font-mono text-2xs text-fg-4">{fmtDateTime(e.effective_at)}</span>
-                          </div>
-                          <div className="mt-0.5 text-xs text-fg-2"><ActorName e={e} />{e.origin === 'review' && <span className="text-accent"> · review action</span>} — <span className="text-fg-3">{e.reason}</span></div>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs"><EntityLink id={e.decision_id} label="Decision" showTitle={false} />
+                          <span className="text-fg-3">{e.from_state ? `${STATUS[e.from_state].label} → ${STATUS[e.to_state].label}` : 'created'}</span>
                         </div>
+                        <div className="min-w-0 text-xs text-fg-2"><ActorName e={e} />{e.origin === 'review' && <span className="text-accent"> · review action</span>}{e.reason && <div className="text-fg-3">{e.reason}</div>}</div>
+                        <span className="font-mono text-2xs whitespace-nowrap text-fg-4">{fmtDateTime(e.effective_at)}</span>
                       </div>
                     </li>
                   )
                 })}
               </ol>
+              </div>
             </section>
           </div>
           {data.review_events.length > 0 && (
@@ -192,12 +196,12 @@ export default function HistoryPage() {
                 <span className="text-2xs text-fg-4">supersessions, acknowledgements, evidence and ownership changes · append-only</span>
               </SectionHeader>
               <div className="mt-1 overflow-hidden rounded-lg border border-line">
-                <div className="grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_140px] gap-4 bg-s1 px-3 py-2 text-left text-2xs uppercase tracking-[0.08em] text-fg-4">
+                <div className="grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_164px] gap-4 bg-s1 px-3 py-2 text-left text-2xs uppercase tracking-[0.08em] text-fg-4">
                   <span>Event</span><span>Kind</span><span>What changed</span><span>Who and why</span><span>When</span>
                 </div>
                 <ol className="divide-y divide-line">
                   {[...data.review_events].reverse().map((e) => (
-                    <li key={e.id} className={cx('grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_140px] items-start gap-4 px-3 py-2.5', e.after_as_of ? 'opacity-35' : 'hover:bg-s2')}>
+                    <li key={e.id} className={cx('grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_164px] items-start gap-4 px-3 py-2.5', e.after_as_of ? 'opacity-35' : 'hover:bg-s2')}>
                       <Mono className="pt-0.5 text-2xs">{e.id}</Mono>
                       <span className="font-mono text-2xs text-warn">{reviewEventSummary(e).tag}</span>
                       <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
@@ -205,7 +209,7 @@ export default function HistoryPage() {
                         {e.kind !== 'supersession' && e.decision_ids.length > 0 && <><span className="text-fg-3">for</span>{e.decision_ids.map((id) => <EntityLink key={id} id={id} label="Decision" showTitle={false} />)}</>}
                       </div>
                       <div className="min-w-0 text-xs text-fg-2"><ActorName e={e} />{e.reason && <div className="text-fg-3">{e.reason}</div>}</div>
-                      <span className="font-mono text-2xs text-fg-4">{fmtDateTime(e.effective_at)}</span>
+                      <span className="font-mono text-2xs whitespace-nowrap text-fg-4">{fmtDateTime(e.effective_at)}</span>
                     </li>
                   ))}
                 </ol>

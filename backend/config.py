@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -21,8 +21,9 @@ class ConfigError(RuntimeError):
 
 class FreshnessPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    review_after_days: PositiveInt  # age (from observed_at) after which the evidence should be re-checked
-    warn_days: int = Field(30, ge=0)  # how long before that date it shows as "review due soon"
+    # strict: "90" or true is a typo to report, not a number to guess
+    review_after_days: int = Field(gt=0, strict=True)  # age (from observed_at) after which the evidence should be re-checked
+    warn_days: int = Field(30, ge=0, strict=True)  # how long before that date it shows as "review due soon"
     why: str = ""  # shown to users, so a flag always explains itself
 
     @model_validator(mode="after")
@@ -61,10 +62,14 @@ def load_freshness_policy(raw: str | None) -> dict[str, dict | None]:
     if not isinstance(override, dict):
         raise ConfigError(f"{var} must be a JSON object mapping a source kind to a policy object or null, "
                           f"not a {type(override).__name__}")
+    seen: dict[str, str] = {}
     for kind, value in override.items():
         key = kind.strip().lower()
         if not key:
             raise ConfigError(f"{var} has an empty source kind")
+        if key in seen:
+            raise ConfigError(f"{var} names the source kind {key!r} twice ({seen[key]!r} and {kind!r}); kinds ignore case")
+        seen[key] = kind
         if value is None:
             table[key] = None
             continue

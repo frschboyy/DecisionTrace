@@ -5,7 +5,7 @@ import { EntityLink, PathTrail, StatusBadge, WorkStatus, cx } from './ui'
 
 /** Open work that still depends on a decision which has since been superseded. */
 /** Structural problems that make the supersession queries return less than they should. */
-function IntegrityWarning({ data }: { data: Reassessment }) {
+export function IntegrityWarning({ data }: { data: Reassessment }) {
   if (!data.integrity?.length) return null
   return (
     <div role="alert" className="rounded-lg border border-bad/40 bg-bad/5 px-4 py-3 text-xs text-fg-2">
