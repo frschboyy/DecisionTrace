@@ -327,7 +327,7 @@ INTEGRITY_EVIDENCE = "MATCH (e:Evidence) RETURN e.id AS id, e.observed_at AS obs
 
 INTEGRITY_STATE_EVENTS = """
 MATCH (d:Decision)-[:HAS_STATE_EVENT]->(e:StateEvent)
-RETURN d.id AS decision_id, e.id AS id, e.effective_at AS effective_at
+RETURN d.id AS decision_id, e.id AS id, e.effective_at AS effective_at, e.to_state AS to_state
 ORDER BY e.id
 """
 

@@ -287,7 +287,7 @@ Set `DECISIONTRACE_DB` to use a different store file.
 python -m pytest
 ```
 
-There are 140 tests (`tests/test_api.py`, `tests/test_review_semantics.py`, `tests/test_maintenance.py`, `tests/test_integrity.py`, `tests/test_consistency.py`, `tests/test_graph_integrity.py`, `tests/test_fix_pass.py`), each against a fresh temporary `.rl` store; the demo store is never touched. Date-dependent tests use a fixed clock (`tests/conftest.py`). They cover:
+There are 143 tests (`tests/test_api.py`, `tests/test_review_semantics.py`, `tests/test_maintenance.py`, `tests/test_integrity.py`, `tests/test_consistency.py`, `tests/test_graph_integrity.py`, `tests/test_fix_pass.py`), each against a fresh temporary `.rl` store; the demo store is never touched. Date-dependent tests use a fixed clock (`tests/conftest.py`). They cover:
 
 - seed integrity and separate claims per decision;
 - impact selectivity with exact expected IDs;

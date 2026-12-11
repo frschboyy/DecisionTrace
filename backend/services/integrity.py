@@ -24,6 +24,10 @@ def check(inputs: dict, now: str) -> list[dict]:
     approved = [r for r in inputs["supersessions"] if r["edge"].get("state") == "approved"]
     status = {d["id"]: d["status"] for d in inputs["decisions"]}
 
+    # A successor is in force only if it was ever accepted (status alone can be corrupted to
+    # under_review or contested on a decision that never was). Without event inputs, use status.
+    events = inputs.get("state_events")
+    accepted = {e["decision_id"] for e in events if e.get("to_state") == "accepted"} if events is not None else None
     for r in inputs["supersessions"]:
         pair, state = [r["from_id"], r["to_id"]], r["edge"].get("state")
         if r["from_id"] == r["to_id"]:
@@ -33,10 +37,12 @@ def check(inputs: dict, now: str) -> list[dict]:
             problems.append(_problem("invalid_edge_state", "error", pair,
                                      f"The supersession {r['from_id']} -> {r['to_id']} has state {state!r}; it must be one of "
                                      f"proposed, approved or rejected, so it is ignored everywhere until corrected."))
-        if state == "approved" and r["from_status"] in ("proposed", "rejected"):
+        if state == "approved" and (r["from_status"] in ("proposed", "rejected")
+                                    or (accepted is not None and r["from_id"] not in accepted)):
             problems.append(_problem("approved_successor_not_in_force", "error", pair,
                                      f"{r['from_id']} is recorded as the approved successor of {r['to_id']}, but {r['from_id']} is "
-                                     f"{r['from_status']}, never accepted. Nothing on this line can be named as in force until corrected."))
+                                     f"{r['from_status']} and was never accepted. Nothing on this line can be named as in force "
+                                     f"until corrected."))
 
     # cycles: a decision reachable from itself along approved edges (newer -> older)
     older: dict[str, set[str]] = {}

@@ -117,7 +117,12 @@ class ExplorerService:
         if decision["status"] != "superseded":
             return None
         head = self.repo.in_force(decision["id"])
-        return head if head and head["head"]["status"] not in NOT_IN_FORCE else None
+        return head if head and self._can_be_in_force(head["head"]) else None
+
+    def _can_be_in_force(self, d: dict) -> bool:
+        """Status alone is not enough: the decision must also have been accepted at some point
+        (a deferred or contested decision that was accepted is still in force; one never accepted is not)."""
+        return d["status"] not in NOT_IN_FORCE and any(e.get("to_state") == "accepted" for e in self.repo.decision_events(d["id"]))
 
     # ----------------------------------------------------------------- impact
     def impact(self, decision_id: str) -> dict | None:
@@ -182,7 +187,7 @@ class ExplorerService:
         historical: dict[tuple[str, str], dict] = {}
         for r in self.repo.superseded_dependencies(decision_id):
             issue, old, head = r["issue"], r["old_decision"], r["successor"]
-            if head["status"] in NOT_IN_FORCE:
+            if not self._can_be_in_force(head):
                 continue  # the chain ends in a decision that was never accepted: an integrity error, not a successor
             key = (issue["id"], old["id"])
             bucket = items if issue["status"] in OPEN_ISSUE else historical

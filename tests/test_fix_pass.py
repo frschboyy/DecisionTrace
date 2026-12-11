@@ -296,3 +296,26 @@ def test_long_lineage_says_it_was_truncated(db_path):
         assert any(p["kind"] == "truncated" for p in long["integrity"]) and len(long["decisions"]) == 12
         short = c.get("/api/decisions/DEC-009").json()["lineage"]
         assert not any(p["kind"] == "truncated" for p in short["integrity"])
+
+
+@pytest.mark.parametrize("status", ["under_review", "contested"])
+def test_successor_never_accepted_is_not_in_force_whatever_its_status(db_path, clock, status):
+    """N3 follow-up: a corrupted approved edge from a decision that was never accepted (still
+    under_review, or contested) must not make it the decision in force."""
+    seeded(db_path)
+    cypher(db_path, "MATCH (p:Decision {id:'DEC-022'})-[s:SUPERSEDES]->(t:Decision {id:'DEC-014'}) "
+                    "SET s.state = 'approved', s.decided_at = '2026-12-01T00:00:00Z', t.status = 'superseded', p.status = $st",
+           {"st": status})
+    with TestClient(create_app(db_path)) as c:
+        found = {(p["kind"], tuple(p["entities"])) for p in c.get("/api/integrity").json()["problems"]}
+        assert ("approved_successor_not_in_force", ("DEC-022", "DEC-014")) in found
+        assert c.get("/api/decisions/DEC-014").json()["supersessions"]["in_force"] is None
+        assert not any(x["successor"]["id"] == "DEC-022" for x in c.get("/api/reassessment").json()["items"])
+
+
+def test_deferred_accepted_successor_is_still_in_force(client, clock):
+    """The stricter rule must not hide a real successor that was accepted and later deferred."""
+    assert act(client, "DEC-022", "accept_proposal", "Adopt UUIDv7.").status_code == 200
+    assert act(client, "DEC-022", "keep_under_review", "Revisit the rollout plan.").status_code == 200
+    assert client.get("/api/decisions/DEC-014").json()["supersessions"]["in_force"]["head"]["id"] == "DEC-022"
+    assert client.get("/api/integrity").json()["ok"]
