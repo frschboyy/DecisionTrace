@@ -1,0 +1,110 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+/* ---------------------------------------------------------------------------
+   DecisionTrace design tokens.
+   Ink backgrounds, three surface steps, hairline borders, one teal accent.
+   Semantic colours are reserved for meaning (status, relation type).
+--------------------------------------------------------------------------- */
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "SFMono-Regular", monospace;
+
+  --color-ink: #0b0d10;
+  --color-s1: #0f1215;      /* sidebar, top bar */
+  --color-s2: #13171b;      /* working panels */
+  --color-s3: #191e23;      /* raised, hover */
+  --color-s4: #20262c;      /* pressed, selected */
+  --color-line: #222830;
+  --color-line-strong: #2e3640;
+
+  --color-fg: #e5e8ec;
+  --color-fg-2: #a8b0ba;
+  --color-fg-3: #737c87;
+  --color-fg-4: #4c545e;
+
+  --color-accent: #4fc1b0;
+  --color-accent-strong: #6fd6c6;
+  --color-accent-dim: #4fc1b01f;
+
+  --color-ok: #5cc48a;        /* accepted, supports */
+  --color-warn: #e0aa55;      /* proposed, under review */
+  --color-bad: #e8695f;       /* rejected, contradicts */
+  --color-contest: #e67aa2;   /* contested */
+  --color-muted: #7d8692;     /* superseded, historical */
+  --color-info: #74afe6;      /* qualifies */
+
+  /* entity identity (graph + chips) */
+  --color-t-decision: #4fc1b0;
+  --color-t-claim: #929cf2;
+  --color-t-evidence: #d2b47c;
+  --color-t-source: #9aa3ad;
+  --color-t-component: #74afe6;
+  --color-t-issue: #e59a74;
+  --color-t-pr: #b693ea;
+
+  --text-2xs: 10.5px;
+  --text-xs: 11.5px;
+  --text-sm: 12.5px;
+  --text-base: 13.5px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-ink);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  font-feature-settings: "cv11", "ss01", "ss03";
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection { background: #4fc1b055; }
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* quiet scrollbars */
+* { scrollbar-width: thin; scrollbar-color: #2a3038 transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: #2a3038; border-radius: 8px; }
+
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* hatched treatment used for contested status */
+.hatch {
+  background-image: repeating-linear-gradient(135deg, #e67aa21f 0 4px, transparent 4px 8px);
+}
+
+/* line highlight in the source inspector */
+.src-line-hit { background: #4fc1b014; box-shadow: inset 2px 0 0 var(--color-accent); }
+.src-line-hit.rel-CONTRADICTS { background: #e8695f14; box-shadow: inset 2px 0 0 var(--color-bad); }
+.src-line-hit.rel-QUALIFIES { background: #74afe614; box-shadow: inset 2px 0 0 var(--color-info); }
+.src-line-hit.rel-SUPPORTS { background: #5cc48a12; box-shadow: inset 2px 0 0 var(--color-ok); }
+.src-line-hit.is-focus { outline: 1px solid #4fc1b055; outline-offset: -1px; }
+
+/* React Flow theming */
+.react-flow { --xy-background-color: transparent; }
+.react-flow__attribution { display: none; }
+.react-flow__controls { box-shadow: none !important; border: 1px solid var(--color-line); border-radius: 8px; overflow: hidden; }
+.react-flow__controls-button { background: var(--color-s2) !important; border-bottom: 1px solid var(--color-line) !important; fill: var(--color-fg-2) !important; width: 28px !important; height: 28px !important; }
+.react-flow__controls-button:hover { background: var(--color-s3) !important; }
+.react-flow__controls-button svg { fill: var(--color-fg-2) !important; }
+.react-flow__minimap { background: var(--color-s1) !important; border: 1px solid var(--color-line); border-radius: 8px; }
+.react-flow__handle { opacity: 0; width: 1px; height: 1px; min-width: 0; min-height: 0; border: 0; }
+.react-flow__edge-textbg { fill: var(--color-ink); }
+
+@keyframes fade-in { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+.fade-in { animation: fade-in 160ms ease-out; }
+/* transform only: drawers stay fully opaque while they enter */
+@keyframes slide-in { from { transform: translateX(16px); } to { transform: none; } }
+.slide-in { animation: slide-in 180ms ease-out; }

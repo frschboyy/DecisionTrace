@@ -1,0 +1,48 @@
+$ python3 capability_smoke.py
+quantified traversal: [{'id': 'b'}, {'id': 'c'}]
+vector search: [{'id': 'd1', 'score': 1.0}, {'id': 'd2', 'score': 0.5}]
+transaction bookmark: relate:5
+counts: [{'n': 6}]
+
+$ python3 decisiontrace_poc.py
+Relate version: 1.6.0
+Store: /home/ubuntu/work/decisiontrace-poc/decisiontrace.rl
+Counts: [{'labels': ['Claim'], 'count': 2}, {'labels': ['Component'], 'count': 3}, {'labels': ['Decision'], 'count': 3}, {'labels': ['Evidence'], 'count': 6}, {'labels': ['Issue'], 'count': 3}, {'labels': ['PullRequest'], 'count': 2}, {'labels': ['Source'], 'count': 6}]
+
+=== lineage (4 rows) ===
+{"claim": "Integer identifiers are the best current choice for the billing subsystem.", "claim_id": "cl-int-1", "decision_id": "dec-int", "evidence": "The benchmark shows integer joins are faster for the current workload.", "evidence_date": "2025-03-10", "evidence_id": "ev-int-2", "evidence_status": "verified", "rationale": "Compatibility and current benchmark results.", "replacement_id": "dec-uuid", "source_id": "src-benchmark-2025", "source_title": "Identifier benchmark", "status": "accepted", "supersession_state": "proposed", "title": "Use integer identifiers"}
+{"claim": "Integer identifiers are the best current choice for the billing subsystem.", "claim_id": "cl-int-1", "decision_id": "dec-int", "evidence": "Integer IDs preserve compatibility with the existing event schema.", "evidence_date": "2025-03-12", "evidence_id": "ev-int-1", "evidence_status": "verified", "rationale": "Compatibility and current benchmark results.", "replacement_id": "dec-uuid", "source_id": "src-design-2025", "source_title": "Identifier design", "status": "accepted", "supersession_state": "proposed", "title": "Use integer identifiers"}
+{"claim": "Integer identifiers are the best current choice for the billing subsystem.", "claim_id": "cl-int-1", "decision_id": "dec-int", "evidence": "The current identifier choice does not expose customer data by itself.", "evidence_date": "2025-04-05", "evidence_id": "ev-privacy-1", "evidence_status": "verified", "rationale": "Compatibility and current benchmark results.", "replacement_id": "dec-uuid", "source_id": "src-privacy-2025", "source_title": "Privacy review", "status": "accepted", "supersession_state": "proposed", "title": "Use integer identifiers"}
+{"claim": "Integer identifiers are the best current choice for the billing subsystem.", "claim_id": "cl-int-1", "decision_id": "dec-int", "evidence": "UUIDs would simplify cross-region identifier generation.", "evidence_date": "2025-06-04", "evidence_id": "ev-uuid-1", "evidence_status": "review_needed", "rationale": "Compatibility and current benchmark results.", "replacement_id": "dec-uuid", "source_id": "src-migration-2025", "source_title": "UUID migration discussion", "status": "accepted", "supersession_state": "proposed", "title": "Use integer identifiers"}
+
+=== impact (4 rows) ===
+{"component": "Billing database", "component_id": "comp-billing-db", "decision_id": "dec-int", "evidence_id": "ev-privacy-1", "issue": "Backfill billing identifiers", "issue_id": "issue-101", "pull_request": "Add billing ID backfill", "pull_request_id": "pr-201", "source_title": "Privacy review"}
+{"component": "Billing database", "component_id": "comp-billing-db", "decision_id": "dec-int", "evidence_id": "ev-int-2", "issue": "Backfill billing identifiers", "issue_id": "issue-101", "pull_request": "Add billing ID backfill", "pull_request_id": "pr-201", "source_title": "Identifier benchmark"}
+{"component": "Billing database", "component_id": "comp-billing-db", "decision_id": "dec-int", "evidence_id": "ev-int-1", "issue": "Backfill billing identifiers", "issue_id": "issue-101", "pull_request": "Add billing ID backfill", "pull_request_id": "pr-201", "source_title": "Identifier design"}
+{"component": "Billing database", "component_id": "comp-billing-db", "decision_id": "dec-int", "evidence_id": "ev-uuid-1", "issue": "Backfill billing identifiers", "issue_id": "issue-101", "pull_request": "Add billing ID backfill", "pull_request_id": "pr-201", "source_title": "UUID migration discussion"}
+
+=== conflicts (3 rows) ===
+{"contradicting_evidence": "ev-cache-2", "decision_id": "dec-cache", "evidence_date": "2025-06-20", "proposed_replacement": null, "status": "accepted", "supersession_state": null, "title": "Use asynchronous cache invalidation"}
+{"contradicting_evidence": "ev-uuid-1", "decision_id": "dec-int", "evidence_date": "2025-06-04", "proposed_replacement": "dec-uuid", "status": "accepted", "supersession_state": "proposed", "title": "Use integer identifiers"}
+{"contradicting_evidence": "ev-uuid-1", "decision_id": "dec-uuid", "evidence_date": "2025-06-04", "proposed_replacement": null, "status": "proposed", "supersession_state": null, "title": "Migrate billing IDs to UUIDs"}
+
+=== historical (3 rows) ===
+{"decision_id": "dec-cache", "evidence_date": "2025-02-01", "evidence_id": "ev-cache-1", "status": "accepted", "title": "Use asynchronous cache invalidation"}
+{"decision_id": "dec-int", "evidence_date": "2025-03-10", "evidence_id": "ev-int-2", "status": "accepted", "title": "Use integer identifiers"}
+{"decision_id": "dec-int", "evidence_date": "2025-03-12", "evidence_id": "ev-int-1", "status": "accepted", "title": "Use integer identifiers"}
+
+Query timings (ms): {'lineage': 0.773, 'impact': 0.776, 'conflicts': 0.61, 'historical': 0.46}
+
+=== after close and reopen (3 rows) ===
+{"id": "dec-cache", "status": "accepted"}
+{"id": "dec-int", "status": "accepted"}
+{"id": "dec-uuid", "status": "proposed"}
+
+PERSISTENCE TEST: PASS
+
+$ python3 baseline_comparison.py
+lineage: 4 rows; 0.013 ms; result=[('dec-int', 'ev-int-1', 'src-design-2025', 'SUPPORTS'), ('dec-int', 'ev-int-2', 'src-benchmark-2025', 'SUPPORTS'), ('dec-int', 'ev-uuid-1', 'src-migration-2025', 'CONTRADICTS'), ('dec-int', 'ev-privacy-1', 'src-privacy-2025', 'SUPPORTS')]
+impact: 1 rows; 0.006 ms; result=[('issue-101', 'pr-201')]
+conflicts: 2 rows; 0.005 ms; result=['cl-cache-1', 'cl-int-1']
+
+Interpretation: the baseline can answer this tiny fixture, but it requires application-owned joins and relationship conventions. Relate makes the paths explicit, reusable, and queryable with Cypher; this is a maintainability and inspectability advantage, not a benchmark claim.
