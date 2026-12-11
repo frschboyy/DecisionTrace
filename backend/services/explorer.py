@@ -9,7 +9,7 @@ from backend.seed.data import PROJECT
 from backend.services.freshness import evidence_freshness, supersession
 from backend.services.history import now_iso
 from backend.services.integrity import check as integrity_check
-from backend.services.review import ReviewService, group_claims
+from backend.services.review import ReviewService, group_claims, is_acceptance, is_human
 
 OPEN_ISSUE = {"open"}
 OPEN_PR = {"open", "draft"}
@@ -58,8 +58,9 @@ def topological_lineage(ids: set[str], transitions: dict[tuple, dict]) -> tuple[
 
 
 class ExplorerService:
-    def __init__(self, repo: GraphRepository, reviews: ReviewService):
+    def __init__(self, repo: GraphRepository, reviews: ReviewService, project: dict = PROJECT):
         self.repo = repo
+        self.project = project
         self.reviews = reviews
 
     # -------------------------------------------------------------- decisions
@@ -117,12 +118,21 @@ class ExplorerService:
         if decision["status"] != "superseded":
             return None
         head = self.repo.in_force(decision["id"])
-        return head if head and self._can_be_in_force(head["head"]) else None
+        if not head or not self._human_approved(head.pop("attribution")) or not self._can_be_in_force(head["head"]):
+            return None
+        return head
+
+    @staticmethod
+    def _human_approved(attribution: list[dict]) -> bool:
+        """Every approved edge on the chain was approved by a person (or is unlabelled legacy). An edge
+        labelled as written by a system, GitHub or an unknown kind replaces nothing (integrity reports it)."""
+        return all(is_human(a) for a in attribution)
 
     def _can_be_in_force(self, d: dict) -> bool:
         """Status alone is not enough: the decision must also have been accepted at some point
-        (a deferred or contested decision that was accepted is still in force; one never accepted is not)."""
-        return d["status"] not in NOT_IN_FORCE and any(e.get("to_state") == "accepted" for e in self.repo.decision_events(d["id"]))
+        (a deferred or contested decision that was accepted is still in force; one never accepted, or
+        accepted only by a system or migration, is not)."""
+        return d["status"] not in NOT_IN_FORCE and any(is_acceptance(e) for e in self.repo.decision_events(d["id"]))
 
     # ----------------------------------------------------------------- impact
     def impact(self, decision_id: str) -> dict | None:
@@ -187,8 +197,8 @@ class ExplorerService:
         historical: dict[tuple[str, str], dict] = {}
         for r in self.repo.superseded_dependencies(decision_id):
             issue, old, head = r["issue"], r["old_decision"], r["successor"]
-            if not self._can_be_in_force(head):
-                continue  # the chain ends in a decision that was never accepted: an integrity error, not a successor
+            if not self._human_approved(r["attribution"]) or not self._can_be_in_force(head):
+                continue  # an automated approval on the chain, or a head never accepted: an integrity error, not a successor
             key = (issue["id"], old["id"])
             bucket = items if issue["status"] in OPEN_ISSUE else historical
             if key in bucket and len(bucket[key]["chain"]) <= len(r["chain"]):
@@ -265,6 +275,7 @@ class ExplorerService:
         transitions: dict[tuple, dict] = {}
         pending: dict[tuple, dict] = {}
         rejected: dict[tuple, dict] = {}
+        attribution: dict[tuple, dict] = {}
         truncated = False
         while frontier:
             did = frontier.pop()
@@ -275,6 +286,8 @@ class ExplorerService:
                     newer, older = (did, other) if direction == "out" else (other, did)
                     entry = {"from": newer, "to": older, **{k: edge.get(k) for k in (
                         "state", "rationale", "proposed_at", "decided_at", "decided_by", "decision_reason")}}
+                    # trust attribution decides approved_by but is not part of the public lineage shape
+                    attribution[(newer, older)] = {k: edge.get(k) for k in ("actor_kind", "origin") if k in edge}
                     if edge["state"] == "proposed":
                         target_status = (r["decision"] if direction == "out" else self.repo.get_decision(did)["decision"])["status"]
                         entry["orphaned"] = target_status in ("superseded", "rejected")
@@ -292,8 +305,8 @@ class ExplorerService:
         transitions = {k: t for k, t in transitions.items() if t["from"] in seen and t["to"] in seen}
         replaces = {d: sorted(t["to"] for t in transitions.values() if t["from"] == d) for d in seen}
         replaced_by = {d: sorted(t["from"] for t in transitions.values() if t["to"] == d) for d in seen}
-        for t in transitions.values():
-            t["approved_by"] = self._approver(t)
+        for key, t in transitions.items():
+            t["approved_by"] = self._approver({**t, **attribution.get(key, {})})
 
         order, problems = topological_lineage(seen, transitions)
         problems += [{"kind": "multiple_successors", "decisions": [d, *replaced_by[d]],
@@ -328,17 +341,17 @@ class ExplorerService:
         """Who approved a supersession, and where that comes from. Never guessed: the edge's
         decided_by, else the actor of the matching review event, else of the state event that
         recorded the replaced decision as superseded at that moment, else unknown. Events
-        reconstructed by a store upgrade carry no real actor and are skipped."""
-        if t.get("decided_by"):
+        reconstructed by a store upgrade or written by a system (e.g. a GitHub sync) carry no human actor and are skipped."""
+        if t.get("decided_by") and is_human(t):
             return {"name": t["decided_by"], "basis": "edge", "event_id": None}
         for e in self.repo.decision_review_events(t["from"]):
             if (e.get("kind") == "supersession" and e.get("edge_to") == t["to"] and e.get("to_state") == "approved"
-                    and e.get("origin") != "migration" and e.get("actor")):
+                    and is_human(e) and e.get("actor")):
                 return {"name": e["actor"], "basis": "review_event", "event_id": e["id"]}
         if not t.get("decided_at"):  # nothing ties a state event to this approval: do not guess
             return {"name": None, "basis": "unknown", "event_id": None}
         for e in self.repo.decision_events(t["to"]):
-            if (e.get("to_state") == "superseded" and e.get("origin") != "migration" and e.get("actor")
+            if (e.get("to_state") == "superseded" and is_human(e) and e.get("actor")
                     and e.get("effective_at") == t["decided_at"]):
                 return {"name": e["actor"], "basis": "state_event", "event_id": e["id"]}
         return {"name": None, "basis": "unknown", "event_id": None}
@@ -463,7 +476,7 @@ class ExplorerService:
                                        and a["decision"]["id"] in {d["id"] for d in comp["decisions"]}), default=None)
 
         return {
-            "project": PROJECT,
+            "project": self.project,
             "metrics": {
                 "accepted": statuses.count("accepted"),
                 "awaiting_review": statuses.count("proposed") + statuses.count("under_review"),

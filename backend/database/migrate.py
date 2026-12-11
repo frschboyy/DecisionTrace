@@ -32,13 +32,13 @@ RETURN p.id AS from_id, t.id AS to_id, properties(s) AS edge
 _CREATE_EVENT = """
 MATCH (p:Decision {id: $from_id}), (t:Decision {id: $to_id})
 CREATE (e:ReviewEvent {id: $id, seq: $seq, kind: 'supersession', to_state: $to_state, effective_at: $at, recorded_at: $at,
-  actor: 'migration', reason: $reason, origin: 'migration', action: $action, edge_from: $from_id, edge_to: $to_id})
+  actor: 'migration', actor_kind: 'system', reason: $reason, origin: 'migration', action: $action, edge_from: $from_id, edge_to: $to_id})
 SET e += $extra
 CREATE (p)-[:HAS_REVIEW_EVENT]->(e), (t)-[:HAS_REVIEW_EVENT]->(e)
 """
 
 
-def upgrade(graph: Graph) -> dict[str, int]:
+def upgrade(graph: Graph, demo_project: bool = True) -> dict[str, int]:
     def write(g: Graph) -> dict[str, int]:
         evidence = g.one(_EVIDENCE_RECORDED_AT)["n"]
         seq = g.one("MATCH (e:ReviewEvent) RETURN coalesce(max(e.seq), 0) AS seq")["seq"]
@@ -59,7 +59,8 @@ def upgrade(graph: Graph) -> dict[str, int]:
         # Migration marker records it), so an issue deleted later is never resurrected; an issue whose
         # decision or component is missing is skipped and reported by /api/integrity, never forced.
         added: list[str] = []
-        if not g.query("MATCH (m:Migration {id: $id}) RETURN m.id AS id", {"id": SEED_ISSUES_MARKER}):
+        # Only the demo project gets demo issues: a non-Ledgerline store never receives Ledgerline data.
+        if demo_project and not g.query("MATCH (m:Migration {id: $id}) RETURN m.id AS id", {"id": SEED_ISSUES_MARKER}):
             skipped: list[str] = []
             demo = any(g.query("MATCH (n:Issue {id: $id}) RETURN n.id AS id", {"id": i["id"]}) for i in data.ISSUES)
             for i in data.ISSUES:

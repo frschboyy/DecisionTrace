@@ -33,7 +33,7 @@ from datetime import date, timedelta
 
 from backend import config
 from backend.repositories.graph_repository import GraphRepository
-from backend.services.freshness import decision_concerns, evidence_freshness, supersession
+from backend.services.freshness import _dt, decision_concerns, evidence_freshness, supersession
 from backend.services.history import now_iso
 
 TERMINAL = {"superseded", "rejected"}
@@ -57,8 +57,11 @@ class ReviewError(Exception):
 
 
 def acknowledgement(props: dict | None) -> dict | None:
+    """A person's acknowledgement of challenging evidence, or None. One written by a system, GitHub or an
+    unknown kind is not one (is_human); an unlabelled one is legacy and keeps its v2.1 meaning."""
     props = props or {}
-    if not props.get("reviewed_at"):
+    if not props.get("reviewed_at") or not is_human({"actor_kind": props.get("reviewed_kind"),
+                                                      "origin": props.get("reviewed_origin")}):
         return None
     return {"reviewed_at": props["reviewed_at"], "reviewed_by": props.get("reviewed_by"), "note": props.get("review_note")}
 
@@ -84,10 +87,44 @@ def group_claims(rows: list[dict], now: str | None = None) -> list[dict]:
 CONCLUSIVE_ACTIONS = {"accept_proposal", "reject_proposal", "mark_contested", "reaffirm"}
 
 
+# The only origins a person's judgement is written with: the review UI, and the demo seed.
+# An allowlist, so a new or misspelt automated origin (github, github-app, ci, sync...) fails safe.
+HUMAN_ORIGINS = {"review", "seed"}
+
+
+def _norm(value):
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def is_human(e: dict) -> bool:
+    """Trust boundary for automated writes, applied to events and SUPERSEDES edges alike.
+    - actor_kind set: human only if it is "human" (any case) and the origin is a human origin;
+      "system", "bot", or anything unknown is not.
+    - actor_kind missing (a v2.1 or earlier record, never rewritten): its v2.1 meaning, human, when
+      the origin is missing (edges) or a human origin; never for migration, github or unknown origins.
+    An actor name (decided_by, actor) is never evidence either way."""
+    kind, origin = _norm(e.get("actor_kind")), _norm(e.get("origin"))
+    if kind is None:
+        return origin is None or origin in HUMAN_ORIGINS
+    return kind == "human" and origin in HUMAN_ORIGINS
+
+
+def is_dated(e: dict) -> bool:
+    """effective_at is a readable date or timestamp (the shared freshness parser; date-only and naive
+    values are UTC). Blank, malformed or non-string values are not, and no date is ever substituted."""
+    return _dt(e.get("effective_at")) is not None
+
+
+def is_acceptance(e: dict) -> bool:
+    """A valid acceptance: a dated, human transition to accepted. A decision without one was never
+    accepted (it is still a proposal by role) and cannot be in force, whatever its status or edges say."""
+    return e.get("to_state") == "accepted" and is_dated(e) and is_human(e)
+
+
 def is_assessment(e: dict) -> bool:
     if e.get("from_state") is None or e.get("to_state") in ("superseded", "under_review"):
         return False
-    if e.get("origin") == "migration" or not e.get("effective_at"):  # reconstructed or undatable: not a human assessment
+    if not is_human(e) or not is_dated(e):  # automated, reconstructed or undatable: not a human assessment
         return False
     if e.get("action"):
         return e["action"] in CONCLUSIVE_ACTIONS
@@ -104,7 +141,7 @@ def created_by(events: list[dict]) -> str | None:
     """Who recorded the decision: the actor of its creation event (no from_state). None when that
     event is missing or was reconstructed by a migration, so authorship is never guessed."""
     first = next((e for e in events if e.get("from_state") is None), None)
-    if first is None or first.get("origin") == "migration" or not first.get("actor"):
+    if first is None or not is_human(first) or not first.get("actor"):
         return None
     return first["actor"]
 
@@ -146,7 +183,7 @@ class ReviewService:
 
     # ------------------------------------------------------------- context
     def _accepted_at(self, decision_id: str) -> str | None:
-        accepted = [e["effective_at"] for e in self.repo.decision_events(decision_id) if e["to_state"] == "accepted" and e.get("effective_at")]
+        accepted = [e["effective_at"] for e in self.repo.decision_events(decision_id) if is_acceptance(e)]
         return accepted[0] if accepted else None
 
     def context(self, decision: dict) -> dict:
@@ -154,7 +191,9 @@ class ReviewService:
         status = decision["status"]
         pending = [s for s in self.repo.supersessions(decision["id"])["outgoing"] if s["edge"]["state"] == "proposed"]
         accepted_at = self._accepted_at(decision["id"])
-        is_proposal = status not in TERMINAL and (bool(pending) or (accepted_at is None and status in ("proposed", "under_review")))
+        # Never validly accepted = still a proposal, whatever the status string says (the same rule as
+        # in force and the integrity check). An accepted decision proposing to replace another is also one.
+        is_proposal = status not in TERMINAL and (bool(pending) or accepted_at is None)
         blocked_targets = [s["decision"] for s in pending if s["decision"]["status"] in TERMINAL]
         return {"role": "proposal" if is_proposal else ("existing" if status not in TERMINAL else "closed"),
                 "pending_targets": [s["decision"] for s in pending], "blocked_targets": blocked_targets,
@@ -190,6 +229,11 @@ class ReviewService:
             elif action == "accept_proposal" and ctx["blocked_targets"]:
                 t = ctx["blocked_targets"][0]
                 why = f"{did} cannot be accepted as a replacement: its target {t['id']} is already {t['status']}"
+                approvals = [r for r in self.repo.supersessions(t["id"])["incoming"] if r["edge"].get("state") == "approved"]
+                if approvals and not any(is_human(r["edge"]) for r in approvals):
+                    by = ", ".join(r["decision"]["id"] for r in approvals)
+                    why += (f", but only by an approval not made by a person ({by}). A person can confirm or revoke it first: "
+                            f"POST /api/supersessions/{{from}}/{t['id']}/resolve")
             elif action in ("mark_contested", "reaffirm") and ctx["role"] == "proposal":
                 why = f"'{action}' applies to an accepted decision; {did} is a proposal"
             elif action == "reaffirm" and ctx["accepted_at"] is None:
@@ -365,7 +409,7 @@ class ReviewService:
             return {"state": "unreviewed"}
         if decision["status"] in UNDER_REVIEW:
             return {"state": "unresolved", **ack}
-        outcome = next((e for e in events if e.get("origin") == "review" and (e.get("effective_at") or "") >= ack["reviewed_at"]
+        outcome = next((e for e in events if e.get("origin") == "review" and is_human(e) and (e.get("effective_at") or "") >= ack["reviewed_at"]
                         and (e["to_state"] != e.get("from_state") or e.get("action") == "reaffirm")), None)
         if outcome:
             return {"state": "resolved", **ack, "outcome": {k: outcome.get(k) for k in ("id", "action", "to_state", "effective_at")}}
@@ -513,7 +557,8 @@ class ReviewService:
             if action in PROPOSAL_ACTIONS:
                 for target in ctx["pending_targets"]:
                     new_edge_state = "approved" if action == "accept_proposal" else "rejected"
-                    self.repo.set_supersession_state(decision_id, target["id"], "proposed", new_edge_state, at, actor, reason)
+                    self.repo.set_supersession_state(decision_id, target["id"], "proposed", new_edge_state, at, actor, reason,
+                                                     actor_kind="human", origin="review")
                     review_events.append(self._review_event(
                         [decision_id, target["id"]], "supersession", new_edge_state, at, actor, reason, action,
                         {"from_state": "proposed", "edge_from": decision_id, "edge_to": target["id"]}))
@@ -525,6 +570,57 @@ class ReviewService:
         result = self._atomic(write)
         updated = self.repo.get_decision(decision_id)["decision"]
         return {"decision": updated, **result}
+
+    def resolve_untrusted_supersession(self, from_id: str, to_id: str, resolution: str, actor: str, reason: str) -> dict:
+        """A person's decision on an approved SUPERSEDES edge that is not a person's approval (is_human).
+        confirm: the edge becomes their approval (the successor must have been accepted by a person), and
+        the replaced decision is marked superseded if it is not already.
+        revoke: the edge becomes rejected, and the replaced decision, if superseded and no person approved
+        another successor, gets back its last status set by a person (under_review if there is none).
+        Append-only: the system's values are kept on the review event; no event is invented or removed."""
+        at = now_iso()
+        action = f"{resolution}_supersession"
+
+        def write() -> dict:
+            edge = next((r["edge"] for r in self.repo.supersessions(to_id)["incoming"] if r["decision"]["id"] == from_id), None)
+            if edge is None:
+                raise ReviewError(f"no supersession {from_id} -> {to_id}", 404)
+            if edge.get("state") != "approved" or is_human(edge):
+                raise ReviewError(f"{from_id} -> {to_id} is not an approval made by a system; only those can be confirmed or "
+                                  f"revoked here (use the review actions for proposals)")
+            target, successor = self.repo.get_decision(to_id)["decision"], self.repo.get_decision(from_id)["decision"]
+            replaced = {f"replaced_{k}": edge.get(k) for k in ("decided_at", "decided_by", "decision_reason", "actor_kind", "origin")}
+            events = []
+            if resolution == "confirm":
+                if self._accepted_at(from_id) is None or successor["status"] in TERMINAL:
+                    raise ReviewError(f"{from_id} cannot be confirmed as the successor of {to_id}: it was never accepted by a "
+                                      f"person or is {successor['status']}. Accept it first, or revoke this approval")
+                new_state = "approved"
+                if target["status"] != "superseded":
+                    events.append(self._event(to_id, target["status"], "superseded", at, actor,
+                                              f"Superseded by {from_id} (approval confirmed): {reason}", action))
+            else:
+                new_state = "rejected"
+                others = [r for r in self.repo.supersessions(to_id)["incoming"] if r["decision"]["id"] != from_id
+                          and r["edge"].get("state") == "approved" and is_human(r["edge"])]
+                if target["status"] == "superseded" and not others:
+                    events.append(self._event(to_id, "superseded", self._status_before_supersession(to_id), at, actor,
+                                              f"Approval of {from_id} as its successor revoked: {reason}", action))
+            new_edge = self.repo.set_supersession_state(from_id, to_id, "approved", new_state, at, actor, reason,
+                                                        actor_kind="human", origin="review")
+            review_events = [self._review_event([from_id, to_id], "supersession", new_state, at, actor, reason, action,
+                                                {"from_state": "approved", "edge_from": from_id, "edge_to": to_id, **replaced})]
+            return {"edge": new_edge, "events": events, "review_events": review_events}
+
+        return self._atomic(write)
+
+    def _status_before_supersession(self, decision_id: str) -> str:
+        """The last status a person gave the decision other than superseded; under_review if none, so a
+        person has to decide again rather than an automated status being restored."""
+        for e in reversed(self.repo.decision_events(decision_id)):
+            if is_human(e) and is_dated(e) and e.get("to_state") not in (None, "superseded"):
+                return e["to_state"]
+        return "under_review"
 
     def acknowledge(self, decision_id: str, evidence_id: str, actor: str, reason: str) -> dict:
         at = now_iso()
@@ -543,17 +639,27 @@ class ReviewService:
         return {"decision": self.repo.get_decision(decision_id)["decision"], "events": [], "review_events": events}
 
     def _acknowledge(self, decision_id: str, evidence_id: str, at: str, actor: str, reason: str) -> list[dict]:
-        rows = self.repo.acknowledge_evidence(decision_id, evidence_id, at, actor, reason)
+        # A link acknowledged only by a system may be acknowledged by a person; the replaced values are kept
+        # on the (append-only) review event, so the automated record is not lost.
+        replaceable = [f"{c['claim']['id']}|{c['relation']}" for c in self._challenge_rows(decision_id)
+                       if c["evidence"]["id"] == evidence_id and (c["relation_props"] or {}).get("reviewed_at")
+                       and acknowledgement(c["relation_props"]) is None]
+        rows = self.repo.acknowledge_evidence(decision_id, evidence_id, at, actor, reason, actor_kind="human", origin="review",
+                                              replaceable=replaceable)
         if not rows:
             raise ReviewError(f"{evidence_id} has no unacknowledged challenge to {decision_id}")
         return [self._review_event([decision_id], "acknowledgement", "acknowledged", at, actor, reason, "acknowledge_evidence",
-                                   {"evidence_id": evidence_id, "claim_id": r["claim_id"], "relation": r["relation"]})
+                                   {"evidence_id": evidence_id, "claim_id": r["claim_id"], "relation": r["relation"],
+                                    **({"replaced_reviewed_at": r["prev_at"], "replaced_reviewed_by": r["prev_by"],
+                                        "replaced_reviewed_kind": r["prev_kind"], "replaced_reviewed_origin": r["prev_origin"]}
+                                       if r["prev_at"] else {})})
                 for r in rows]
 
     def _event(self, decision_id: str, frm: str, to: str, at: str, actor: str, reason: str, action: str) -> dict:
         seq = self.repo.next_event_seq()
         return self.repo.append_event(decision_id=decision_id, id=f"SE-{seq:04d}", seq=seq, from_state=frm, to_state=to,
-                                      effective_at=at, recorded_at=at, actor=actor, reason=reason, origin="review", action=action)
+                                      effective_at=at, recorded_at=at, actor=actor, actor_kind="human", reason=reason, origin="review",
+                                      action=action)
 
     # ------------------------------------------- stewardship and evidence edits
     def update_stewardship(self, decision_id: str, actor: str, reason: str | None, changes: dict) -> dict:
@@ -655,5 +761,5 @@ class ReviewService:
                       action: str, extra: dict) -> dict:
         seq = self.repo.next_review_seq()
         return self.repo.append_review_event(decision_ids, extra, id=f"RE-{seq:04d}", seq=seq, kind=kind, to_state=to_state,
-                                             effective_at=at, recorded_at=at, actor=actor, reason=reason, origin="review",
-                                             action=action)
+                                             effective_at=at, recorded_at=at, actor=actor, actor_kind="human", reason=reason,
+                                             origin="review", action=action)

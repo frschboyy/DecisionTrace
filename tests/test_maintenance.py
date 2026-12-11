@@ -23,7 +23,7 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
@@ -179,7 +179,7 @@ def test_stewardship_validation(client):
 
 
 def test_decision_without_owner_or_reliable_author_still_works(db_path):
-    with TestClient(create_app(db_path)):
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)):
         pass
     g = Graph(db_path)
     try:
@@ -187,7 +187,7 @@ def test_decision_without_owner_or_reliable_author_still_works(db_path):
                 "status_changed_at: '2025-01-01T00:00:00Z', created_at: '2025-01-01T00:00:00Z'})")
     finally:
         g.close()
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         d = c.get("/api/decisions/DEC-090")
         assert d.status_code == 200, d.text
         s = d.json()["stewardship"]
@@ -214,10 +214,10 @@ def test_lineage_shows_proposals_as_pending_until_accepted(client):
 
 
 def test_multi_hop_lineage(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-022", "accept_proposal").status_code == 200
     add_proposal(db_path, "DEC-050", "DEC-022", "Third-generation IDs")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-050", "accept_proposal").status_code == 200
         lin = c.get("/api/decisions/DEC-014").json()["lineage"]
         assert [d["id"] for d in lin["decisions"]] == ["DEC-014", "DEC-022", "DEC-050"]
@@ -231,7 +231,7 @@ def test_multi_hop_lineage(db_path):
 
 # ---------------------------------------------------------------- migration
 def test_upgrade_is_idempotent_on_current_store(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         before = c.get("/api/health").json()["counts"]
     g = Graph(db_path)
     try:
@@ -239,5 +239,5 @@ def test_upgrade_is_idempotent_on_current_store(db_path):
         assert upgrade(g) == {"evidence_recorded_at": 0, "supersession_events": 0, "issues": 0}
     finally:
         g.close()
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert c.get("/api/health").json()["counts"] == before

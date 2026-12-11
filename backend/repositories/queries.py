@@ -93,6 +93,7 @@ RETURN properties(i) AS issue, old{.id, .title, .status, .status_changed_at} AS 
        head{.id, .title, .status} AS successor,
        [n IN nodes(chain) | n{.id, .title, .status}] AS chain,
        [r IN relationships(chain) | {state: r.state, decided_at: r.decided_at, decided_by: r.decided_by}] AS hops,
+       [r IN relationships(chain) | {actor_kind: r.actor_kind, origin: r.origin}] AS attribution,
        c{.id, .name} AS component,
        EXISTS { (old)-[:AFFECTS]->(c) } AS old_affects_component,
        EXISTS { (head)-[:AFFECTS]->(c) } AS successor_affects_component,
@@ -119,7 +120,8 @@ DECISION_IN_FORCE = """
 MATCH chain = (head:Decision)-[:SUPERSEDES*1..6]->(d:Decision {id: $id})
 WHERE all(r IN relationships(chain) WHERE r.state = 'approved')
   AND NOT EXISTS { (:Decision)-[a:SUPERSEDES]->(head) WHERE a.state = 'approved' }
-RETURN head{.id, .title, .status} AS head, [n IN nodes(chain) | n.id] AS chain, size(relationships(chain)) AS depth
+RETURN head{.id, .title, .status} AS head, [n IN nodes(chain) | n.id] AS chain, size(relationships(chain)) AS depth,
+       [r IN relationships(chain) | {actor_kind: r.actor_kind, origin: r.origin}] AS attribution
 ORDER BY depth
 LIMIT 1
 """
@@ -147,7 +149,7 @@ WHERE d.status = $from_state
 CREATE (d)-[:HAS_STATE_EVENT]->(e:StateEvent {
   id: $id, seq: $seq, from_state: $from_state, to_state: $to_state,
   effective_at: $effective_at, recorded_at: $recorded_at,
-  actor: $actor, reason: $reason, origin: $origin, action: $action})
+  actor: $actor, actor_kind: $actor_kind, reason: $reason, origin: $origin, action: $action})
 SET d.status = $to_state, d.status_changed_at = $effective_at
 RETURN properties(e) AS event
 """
@@ -159,8 +161,9 @@ RETURN properties(e) AS event
 SET_SUPERSESSION_STATE = """
 MATCH (p:Decision {id: $from_id})-[s:SUPERSEDES]->(t:Decision {id: $to_id})
 WHERE s.state = $expected_state
-  AND ($state <> 'approved' OR NOT EXISTS { (:Decision)-[a:SUPERSEDES]->(t) WHERE a.state = 'approved' })
-SET s.state = $state, s.decided_at = $decided_at, s.decided_by = $decided_by, s.decision_reason = $decision_reason
+  AND ($state <> 'approved' OR NOT EXISTS { (w:Decision)-[a:SUPERSEDES]->(t) WHERE a.state = 'approved' AND w.id <> p.id })
+SET s.state = $state, s.decided_at = $decided_at, s.decided_by = $decided_by, s.decision_reason = $decision_reason,
+    s.actor_kind = $actor_kind, s.origin = $origin
 RETURN properties(s) AS edge
 """
 
@@ -173,7 +176,7 @@ APPEND_REVIEW_EVENT = """
 MATCH (d:Decision) WHERE d.id IN $decision_ids
 WITH collect(d) AS ds
 CREATE (e:ReviewEvent {id: $id, seq: $seq, kind: $kind, to_state: $to_state, effective_at: $effective_at,
-  recorded_at: $recorded_at, actor: $actor, reason: $reason, origin: $origin, action: $action})
+  recorded_at: $recorded_at, actor: $actor, actor_kind: $actor_kind, reason: $reason, origin: $origin, action: $action})
 SET e += $extra
 FOREACH (d IN ds | CREATE (d)-[:HAS_REVIEW_EVENT]->(e))
 RETURN properties(e) AS event, size(ds) AS linked
@@ -194,9 +197,11 @@ ORDER BY e.effective_at, e.seq
 # Explicit acknowledgement of challenging evidence on one decision's claims.
 ACKNOWLEDGE_EVIDENCE = """
 MATCH (d:Decision {id: $decision_id})<-[:INFORMS]-(c:Claim)<-[r:CONTRADICTS|QUALIFIES]-(e:Evidence {id: $evidence_id})
-WHERE r.reviewed_at IS NULL
-SET r.reviewed_at = $at, r.reviewed_by = $actor, r.review_note = $reason
-RETURN type(r) AS relation, c.id AS claim_id
+WHERE r.reviewed_at IS NULL OR c.id + '|' + type(r) IN $replaceable
+WITH r, c, r.reviewed_at AS prev_at, r.reviewed_by AS prev_by, r.reviewed_kind AS prev_kind, r.reviewed_origin AS prev_origin
+SET r.reviewed_at = $at, r.reviewed_by = $actor, r.review_note = $reason,
+    r.reviewed_kind = $actor_kind, r.reviewed_origin = $origin
+RETURN type(r) AS relation, c.id AS claim_id, prev_at, prev_by, prev_kind, prev_origin
 """
 
 # Owner / next review date. Only whitelisted keys reach here (see ReviewService.update_stewardship);
@@ -327,7 +332,8 @@ INTEGRITY_EVIDENCE = "MATCH (e:Evidence) RETURN e.id AS id, e.observed_at AS obs
 
 INTEGRITY_STATE_EVENTS = """
 MATCH (d:Decision)-[:HAS_STATE_EVENT]->(e:StateEvent)
-RETURN d.id AS decision_id, e.id AS id, e.effective_at AS effective_at, e.to_state AS to_state
+RETURN d.id AS decision_id, e.id AS id, e.effective_at AS effective_at, e.to_state AS to_state,
+       e.actor_kind AS actor_kind, e.origin AS origin
 ORDER BY e.id
 """
 

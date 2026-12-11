@@ -14,7 +14,7 @@ import hashlib
 import shutil
 from pathlib import Path
 
-from backend.config import DB_PATH, SOURCES_DIR
+from backend.config import DB_PATH, DEMO_PROJECT_ID, PROJECT_ID, SOURCES_DIR
 from backend.database.connection import Graph
 from backend.database.schema import ensure_schema
 from backend.seed import data
@@ -155,6 +155,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--reset", action="store_true", help="delete the existing store first")
     args = parser.parse_args()
+    if PROJECT_ID != DEMO_PROJECT_ID:
+        raise SystemExit(f"Refusing to seed: project {PROJECT_ID!r} is not the Ledgerline demo ({DB_PATH} keeps its own data only).")
     if args.reset:
         remove_store(DB_PATH)
     g = Graph(DB_PATH)

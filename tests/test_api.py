@@ -19,7 +19,7 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
@@ -220,9 +220,9 @@ def test_historical_state(client):
 
 # ---------------------------------------------------- 9. persistence
 def test_persistence_across_restart(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         c.post("/api/decisions/DEC-009/review", json={"action": "mark_contested", "actor": "Reviewer", "reason": "Persist me please."})
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         d = c.get("/api/decisions/DEC-009").json()
         assert d["decision"]["status"] == "contested"
         assert d["history"][-1]["reason"] == "Persist me please."
@@ -260,7 +260,7 @@ def test_serves_built_frontend_on_same_port(db_path, tmp_path, monkeypatch):
     (dist / "assets" / "app.js").write_text("console.log(1)")
     (tmp_path / "secret.txt").write_text("nope")
     monkeypatch.setattr(app_module, "FRONTEND_DIST", dist)
-    with TestClient(app_module.create_app(db_path)) as c:
+    with TestClient(app_module.create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert c.get("/assets/app.js").text == "console.log(1)"
         assert c.get("/decisions/DEC-014").text == "<div id=root>"
         assert c.get("/..%2Fsecret.txt").text == "<div id=root>"

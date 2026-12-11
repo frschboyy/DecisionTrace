@@ -5,6 +5,7 @@ Run:  uvicorn backend.api.app:app --port 8000
 """
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -13,12 +14,13 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from backend.config import DB_PATH, ROOT
+from backend.config import DB_PATH, PROJECT_ID, ROOT, is_canonical_demo, load_project_id, resolve_store
 from backend.database.connection import Graph
 from backend.database.migrate import upgrade
 from backend.database.schema import ensure_schema
 from backend.models import schemas as S
 from backend.repositories.graph_repository import GraphRepository
+from backend.seed import data
 from backend.seed.seed import is_seeded, seed_graph
 from backend.services.explorer import ExplorerService
 from backend.services.history import HistoryService
@@ -29,27 +31,50 @@ FRONTEND_DIST = ROOT / "frontend" / "dist"
 
 
 class Services:
-    def __init__(self, graph: Graph):
+    def __init__(self, graph: Graph, project: dict = data.PROJECT):
         self.graph = graph
         self.repo = GraphRepository(graph)
         self.reviews = ReviewService(self.repo)
-        self.explorer = ExplorerService(self.repo, self.reviews)
+        self.explorer = ExplorerService(self.repo, self.reviews, project)
         self.history = HistoryService(self.repo)
         self.integrity = IntegrityService(self.repo)
 
 
-def create_app(db_path=None) -> FastAPI:
+def create_app(db_path=None, project_id: str | None = None, *, seed_demo: bool = False) -> FastAPI:
+    """One app serves one project from one store. With no arguments it uses the environment's
+    configuration; otherwise the arguments alone decide, under the same rules (config.resolve_store),
+    and never fall back to the environment's store. Only the Ledgerline demo project is ever seeded
+    or given demo upgrades; any other project starts from (and keeps) only its own data.
+
+    Demo data (seeding an empty store, the demo-issue upgrade) goes only to the canonical demo store,
+    or to a store whose caller passes seed_demo=True (tests, building a demo copy on purpose): never to
+    a store merely because it is opened under the demo name. The environment cannot set seed_demo."""
     state: dict[str, Services] = {}
+    if db_path is None and project_id is None:
+        project, store = PROJECT_ID, DB_PATH
+    else:
+        project, store = resolve_store(load_project_id(project_id), db_path)
+    demo = project == data.PROJECT["id"]
+    if seed_demo and not demo:
+        raise ValueError("seed_demo needs the demo project")
+    demo_data = demo and (seed_demo or is_canonical_demo(store))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        graph = Graph(db_path or DB_PATH)
-        if not is_seeded(graph):
+        graph = Graph(store)
+        seeded = is_seeded(graph)
+        # uvicorn's own logger, so the line shows in the server output with no extra setup
+        log = logging.getLogger("uvicorn.error")
+        log.info("DecisionTrace project %s (%s), store %s", project,
+                 "demo" if demo_data else "demo copy, no demo seeding" if demo else "own data", graph.path)
+        if demo and not demo_data and not seeded:
+            log.warning("Store %s is empty and is not the canonical demo store: it is not seeded", graph.path)
+        if demo_data and not seeded:
             seed_graph(graph)
         else:
             ensure_schema(graph)
-            upgrade(graph)  # additive only; a no-op on current stores
-        state["s"] = Services(graph)
+            upgrade(graph, demo_project=demo_data)  # additive only; a no-op on current stores
+        state["s"] = Services(graph, data.PROJECT if demo else {"id": project, "name": project, "description": ""})
         yield
         graph.close()
 
@@ -71,15 +96,15 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/health")
     def health():
-        report = read(s().integrity.report)
-        return {"ok": True, "relate_version": relate.__version__, "store": str(s().graph.path), "counts": s().repo.counts(),
+        report, counts = read(lambda: (s().integrity.report(), s().repo.counts()))
+        return {"ok": True, "relate_version": relate.__version__, "store": str(s().graph.path), "project": project, "counts": counts,
                 "integrity": {k: report[k] for k in ("ok", "errors", "warnings", "summary")}}
 
     @api.get("/integrity")
     def integrity():
         """Read-only graph integrity report: cycles, double supersession, status/edge mismatches,
         orphaned proposals and missing or inconsistent timestamps. Nothing is repaired."""
-        return s().integrity.report()
+        return read(s().integrity.report)
 
     @api.get("/overview")
     def overview():
@@ -108,9 +133,11 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/decisions/{decision_id}/state", response_model=S.DecisionStateAsOf)
     def state_as_of(decision_id: str, as_of: str = Query(..., description="YYYY-MM-DD or ISO timestamp")):
-        found(s().repo.get_decision(decision_id), f"Decision {decision_id}")
-        try:
+        def answer():
+            found(s().repo.get_decision(decision_id), f"Decision {decision_id}")
             return s().history.decision_state(decision_id, as_of)
+        try:
+            return read(answer)
         except ValueError:
             raise HTTPException(422, "as_of must be YYYY-MM-DD or an ISO-8601 timestamp")
 
@@ -144,6 +171,14 @@ def create_app(db_path=None) -> FastAPI:
         except ReviewError as err:
             raise HTTPException(err.status, str(err))
 
+    @api.post("/supersessions/{from_id}/{to_id}/resolve")
+    def resolve_supersession(from_id: str, to_id: str, body: S.ResolveSupersessionRequest):
+        """Confirm or revoke an approved supersession that was not approved by a person."""
+        try:
+            return s().reviews.resolve_untrusted_supersession(from_id, to_id, body.resolution, body.actor, body.reason)
+        except ReviewError as err:
+            raise HTTPException(err.status, str(err))
+
     @api.post("/evidence/{evidence_id}/supersede")
     def supersede_evidence(evidence_id: str, body: S.SupersedeEvidenceRequest):
         try:
@@ -160,23 +195,23 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/evidence/{evidence_id}/replacement-candidates")
     def replacement_candidates(evidence_id: str):
-        return found(s().reviews.replacement_candidates(evidence_id), f"Evidence {evidence_id}")
+        return found(read(lambda: s().reviews.replacement_candidates(evidence_id)), f"Evidence {evidence_id}")
 
     @api.get("/nodes/{node_id}", response_model=S.NodeDetail)
     def node(node_id: str):
-        return found(s().explorer.node(node_id), f"Entity {node_id}")
+        return found(read(lambda: s().explorer.node(node_id)), f"Entity {node_id}")
 
     @api.get("/evidence/{evidence_id}")
     def evidence(evidence_id: str):
-        return found(s().explorer.evidence(evidence_id), f"Evidence {evidence_id}")
+        return found(read(lambda: s().explorer.evidence(evidence_id)), f"Evidence {evidence_id}")
 
     @api.get("/sources")
     def sources():
-        return s().explorer.sources()
+        return read(s().explorer.sources)
 
     @api.get("/sources/{source_id}", response_model=S.SourceDetail)
     def source(source_id: str):
-        return found(s().explorer.source(source_id), f"Source {source_id}")
+        return found(read(lambda: s().explorer.source(source_id)), f"Source {source_id}")
 
     @api.get("/reviews")
     def reviews():
@@ -191,7 +226,7 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/search", response_model=list[S.SearchHit])
     def search(q: str = Query("", max_length=100)):
-        return s().explorer.search(q)
+        return read(lambda: s().explorer.search(q))
 
     app.include_router(api)
 

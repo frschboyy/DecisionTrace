@@ -59,10 +59,12 @@ class GraphRepository:
         return row["event"]
 
     def set_supersession_state(self, from_id: str, to_id: str, expected_state: str, state: str, decided_at: str,
-                               decided_by: str, decision_reason: str) -> dict:
+                               decided_by: str, decision_reason: str, *, actor_kind: str, origin: str) -> dict:
+        """actor_kind and origin are required: every writer says who decided (see review.is_human)."""
         row = self.g.one(Q.SET_SUPERSESSION_STATE, {"from_id": from_id, "to_id": to_id, "expected_state": expected_state,
                                                     "state": state, "decided_at": decided_at, "decided_by": decided_by,
-                                                    "decision_reason": decision_reason})
+                                                    "decision_reason": decision_reason, "actor_kind": actor_kind,
+                                                    "origin": origin})
         if row is None:
             raise LookupError(f"no {expected_state} SUPERSEDES edge {from_id} -> {to_id}, or {to_id} already has an approved successor")
         return row["edge"]
@@ -82,9 +84,13 @@ class GraphRepository:
     def all_review_events(self) -> list[dict]:
         return self.g.query(Q.ALL_REVIEW_EVENTS)
 
-    def acknowledge_evidence(self, decision_id: str, evidence_id: str, at: str, actor: str, reason: str) -> list[dict]:
+    def acknowledge_evidence(self, decision_id: str, evidence_id: str, at: str, actor: str, reason: str, *,
+                             actor_kind: str, origin: str, replaceable: list[str]) -> list[dict]:
+        """actor_kind and origin are required (see review.is_human). replaceable: "claim_id|RELATION" keys of
+        links whose existing acknowledgement is not a person's; only those may be overwritten."""
         return self.g.query(Q.ACKNOWLEDGE_EVIDENCE, {"decision_id": decision_id, "evidence_id": evidence_id,
-                                                     "at": at, "actor": actor, "reason": reason})
+                                                     "at": at, "actor": actor, "reason": reason, "actor_kind": actor_kind,
+                                                     "origin": origin, "replaceable": replaceable})
 
     def set_decision_fields(self, decision_id: str, fields: dict) -> dict:
         row = self.g.one(Q.SET_DECISION_FIELDS, {"id": decision_id, "fields": fields})

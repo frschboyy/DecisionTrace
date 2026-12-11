@@ -23,7 +23,7 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
@@ -106,7 +106,7 @@ def test_policy_is_named_in_the_explanation_and_fields():
 def test_missing_observed_at_does_not_take_down_the_app(db_path, clock):
     seeded(db_path)
     cypher(db_path, "MATCH (e:Evidence {id:'EV-13'}) REMOVE e.observed_at")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         for url in ("/api/overview", "/api/reviews", "/api/decisions", "/api/decisions/DEC-014", "/api/decisions/DEC-031",
                     "/api/sources", "/api/nodes/EV-13", "/api/evidence/EV-13", "/api/decisions/DEC-031/graph"):
             assert c.get(url).status_code == 200, url

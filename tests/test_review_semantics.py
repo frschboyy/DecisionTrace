@@ -19,7 +19,7 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
@@ -114,10 +114,10 @@ def test_proposal_rejection_records_transition(client):
 
 # ------------------------------------------------- C / DT-19. orphaned and competing proposals
 def test_c_competing_proposal_becomes_orphaned_not_lost(db_path):
-    with TestClient(create_app(db_path)):
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)):
         pass  # seed
     add_proposal(db_path, "DEC-023", "DEC-014", "Use ULIDs for billing identifiers")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         item = next(i for i in c.get("/api/reviews").json() if i["decision"]["id"] == "DEC-014")
         assert sorted(p["decision"]["id"] for p in item["proposals"]) == ["DEC-022", "DEC-023"]
         assert "compete" in item["explanation"]
@@ -157,10 +157,10 @@ def test_d_work_still_depending_on_superseded_decision(client):
 
 
 def test_d_variable_depth_chain_and_no_duplicates(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-022", "accept_proposal").status_code == 200
     add_proposal(db_path, "DEC-040", "DEC-022", "Federated identifier service")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         # Proposed edges never count: DEC-022 is still the successor.
         assert {x["successor"]["id"] for x in c.get("/api/reassessment", params={"decision_id": "DEC-014"}).json()["items"]} == {"DEC-022"}
         assert act(c, "DEC-040", "accept_proposal").status_code == 200
@@ -245,11 +245,11 @@ def test_g_valid_reason_is_stripped_and_accepted(client):
 
 # ------------------------------------------------- H. persistence
 def test_h_events_edges_and_acknowledgements_persist(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-022", "accept_proposal").status_code == 200
         assert ack(c, "DEC-009", "EV-09").status_code == 200
         before = c.get("/api/history").json()
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert c.get("/api/decisions/DEC-014").json()["decision"]["status"] == "superseded"
         assert c.get("/api/decisions/DEC-014").json()["supersessions"]["incoming"][0]["edge"]["state"] == "approved"
         link = next(e for cl in c.get("/api/decisions/DEC-009").json()["claims"] for e in cl["evidence"] if e["id"] == "EV-09")
@@ -261,7 +261,7 @@ def test_h_events_edges_and_acknowledgements_persist(db_path):
 
 # ------------------------------------------------- upgrading an older store
 def test_upgrade_keeps_an_older_store_working(db_path):
-    with TestClient(create_app(db_path)):
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)):
         pass
     g = Graph(db_path)  # make it look like a store seeded before recorded_at / ReviewEvent existed
     try:
@@ -271,7 +271,7 @@ def test_upgrade_keeps_an_older_store_working(db_path):
         g.query("MATCH (m:Migration) DELETE m")  # older stores predate the upgrade marker
     finally:
         g.close()
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         ev = next(e for cl in c.get("/api/decisions/DEC-009").json()["claims"] for e in cl["evidence"] if e["id"] == "EV-09")
         assert ev["recorded_at"] == "2026-11-21T15:00:00Z"
         transitions = [e for e in c.get("/api/decisions/DEC-003").json()["review_events"] if e["kind"] == "supersession"]
@@ -279,6 +279,6 @@ def test_upgrade_keeps_an_older_store_working(db_path):
         assert c.get("/api/health").json()["counts"]["ReviewEvent"] == 3
         rels = {(r["type"], r["other"]["id"]) for r in c.get("/api/nodes/ISS-398").json()["relationships"]}
         assert rels == {("DEPENDS_ON", "DEC-003"), ("IN_COMPONENT", "CMP-CACHE")}
-    with TestClient(create_app(db_path)) as c:  # idempotent
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:  # idempotent
         counts = c.get("/api/health").json()["counts"]
         assert (counts["ReviewEvent"], counts["Issue"]) == (3, 8)

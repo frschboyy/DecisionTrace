@@ -205,6 +205,14 @@ class RetractSupersessionRequest(BaseModel):
     reason: Reason
 
 
+class ResolveSupersessionRequest(BaseModel):
+    """A person's decision on a supersession approved by a system: confirm it as their own approval,
+    or revoke it (the edge becomes rejected and the replaced decision gets its status back)."""
+    resolution: Literal["confirm", "revoke"]
+    actor: Actor
+    reason: Reason
+
+
 class ReviewActionResult(BaseModel):
     decision: Decision
     events: list[StateEvent]

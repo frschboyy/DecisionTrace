@@ -21,7 +21,7 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
@@ -68,7 +68,7 @@ def test_one_malformed_record_does_not_break_the_main_screens(db_path, clock, tr
     seeded(db_path)
     for q in TRIGGERS[trigger]:
         cypher(db_path, q)
-    with TestClient(create_app(db_path), raise_server_exceptions=False) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True), raise_server_exceptions=False) as c:
         urls = ["/api/overview", "/api/reviews", "/api/decisions", "/api/history", "/api/sources/SRC-BENCH-0310",
                 "/api/sources/SRC-RFC-022", "/api/reassessment"]
         urls += [f"/api/decisions/{d}{tail}" for d in ("DEC-003", "DEC-009", "DEC-014", "DEC-022", "DEC-031")
@@ -85,7 +85,7 @@ def test_one_malformed_record_does_not_break_the_main_screens(db_path, clock, tr
 def test_integer_observed_at_is_shown_as_unknown_age(db_path, clock):
     seeded(db_path)
     cypher(db_path, TRIGGERS["integer_observed_at"][0])
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         ev = next(e for cl in c.get("/api/decisions/DEC-014").json()["claims"] for e in cl["evidence"] if e["id"] == "EV-02")
         assert ev["freshness"]["state"] == "unknown" and ev["observed_at"] == "20260101"
 
@@ -101,7 +101,7 @@ def test_queue_order_follows_urgency_then_earliest_date(db_path, clock):
     add_decision(db_path, "DEC-073", status="proposed")
     cypher(db_path, "MATCH (a:Decision {id:'DEC-073'}), (b:Decision {id:'DEC-003'}) "
                     "CREATE (a)-[:SUPERSEDES {state:'proposed', proposed_at:'2026-11-01T00:00:00Z'}]->(b)")  # orphaned
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         q = queue(c)
         lead = [(i["decision"]["id"], i["lead_reason"]) for i in q]
         assert lead[0] == ("DEC-070", "review_overdue")
@@ -124,7 +124,7 @@ def test_invalid_successors_are_integrity_errors_and_never_in_force(db_path, clo
     cypher(db_path, "MATCH (a:Decision {id:'DEC-062'}), (b:Decision {id:'DEC-009'}) SET b.status = 'superseded' "
                     "CREATE (a)-[:SUPERSEDES {state:'approved', proposed_at:'2026-11-01T00:00:00Z', decided_at:'2026-11-02T00:00:00Z'}]->(b)")
     cypher(db_path, "MATCH (a:Decision {id:'DEC-022'}) CREATE (a)-[:SUPERSEDES {state:'bogus', proposed_at:'2026-11-01T00:00:00Z'}]->(a)")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         report = c.get("/api/integrity").json()
         found = {(p["kind"], tuple(p["entities"])) for p in report["problems"] if p["severity"] == "error"}
         assert ("approved_successor_not_in_force", ("DEC-061", "DEC-031")) in found
@@ -161,7 +161,7 @@ def test_proposal_contradiction_surfaces_on_the_target_item(db_path, clock):
     seeded(db_path)
     cypher(db_path, "MATCH (e:Evidence {id:'EV-04'}), (c:Claim)-[:INFORMS]->(:Decision {id:'DEC-022'}) "
                     "WITH e, c LIMIT 1 CREATE (e)-[:CONTRADICTS {rationale:'t'}]->(c) SET e.recorded_at = '2026-12-01T00:00:00Z'")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         item = next(i for i in queue(c) if i["decision"]["id"] == "DEC-014")
         assert "proposal_contradiction" in item["reasons"]
         assert next(p for p in item["proposals"] if p["decision"]["id"] == "DEC-022")["open_contradictions"] == ["EV-04"]
@@ -174,7 +174,7 @@ def test_approver_is_unknown_when_the_edge_has_no_decided_at(db_path):
     cypher(db_path, "MATCH (e:ReviewEvent {kind:'supersession'}) SET e.origin = 'migration'")
     cypher(db_path, "MATCH (:Decision {id:'DEC-003'})-[:HAS_STATE_EVENT]->(e:StateEvent {to_state:'superseded'}) "
                     "SET e.actor = 'Someone Unrelated', e.effective_at = '2025-01-01T00:00:00Z'")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         t = c.get("/api/decisions/DEC-009").json()["lineage"]["transitions"][0]
         assert t["approved_by"] == {"name": None, "basis": "unknown", "event_id": None}
 
@@ -221,7 +221,7 @@ def test_concurrent_detail_reads_never_mix_before_and_after(client):
 def test_deleted_demo_issue_is_not_resurrected(db_path):
     seeded(db_path)
     cypher(db_path, "MATCH (i:Issue {id:'ISS-398'}) DETACH DELETE i")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert c.get("/api/nodes/ISS-398").status_code == 404
 
 
@@ -231,7 +231,7 @@ def test_store_without_the_issue_decision_starts_and_reports_it(db_path):
     cypher(db_path, "MATCH (m:Migration) DELETE m")
     cypher(db_path, "MATCH (i:Issue {id:'ISS-398'}) DETACH DELETE i")
     cypher(db_path, "MATCH (d:Decision {id:'DEC-003'}) DETACH DELETE d")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         kinds = {(p["kind"], tuple(p["entities"])) for p in c.get("/api/integrity").json()["problems"]}
         assert ("seed_issue_skipped", ("ISS-398",)) in kinds
         assert c.get("/api/nodes/ISS-398").status_code == 404
@@ -241,7 +241,7 @@ def test_pre_marker_store_gets_missing_demo_issues_once(db_path):
     seeded(db_path)
     cypher(db_path, "MATCH (m:Migration) DELETE m")
     cypher(db_path, "MATCH (i:Issue {id:'ISS-398'}) DETACH DELETE i")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert c.get("/api/nodes/ISS-398").status_code == 200
         assert "Migration" not in c.get("/api/health").json()["counts"]
 
@@ -257,7 +257,7 @@ def test_lineage_lists_rejected_and_orphaned_proposals(db_path, clock):
     seeded(db_path)
     add_proposal(db_path, "DEC-060", "DEC-014", "Competing replacement")
     add_proposal(db_path, "DEC-081", "DEC-014", "Another replacement")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-081", "reject_proposal", "Not this one.").status_code == 200
         assert act(c, "DEC-022", "accept_proposal", "Adopt UUIDv7.").status_code == 200
         l = c.get("/api/decisions/DEC-014").json()["lineage"]
@@ -291,7 +291,7 @@ def test_long_lineage_says_it_was_truncated(db_path):
     for newer, older in zip(ids[1:], ids):
         cypher(db_path, "MATCH (a:Decision {id:$a}), (b:Decision {id:$b}) CREATE (a)-[:SUPERSEDES {state:'approved', "
                         "proposed_at:'2026-01-01T00:00:00Z', decided_at:'2026-01-02T00:00:00Z'}]->(b)", {"a": newer, "b": older})
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         long = c.get(f"/api/decisions/{ids[0]}").json()["lineage"]
         assert any(p["kind"] == "truncated" for p in long["integrity"]) and len(long["decisions"]) == 12
         short = c.get("/api/decisions/DEC-009").json()["lineage"]
@@ -306,7 +306,7 @@ def test_successor_never_accepted_is_not_in_force_whatever_its_status(db_path, c
     cypher(db_path, "MATCH (p:Decision {id:'DEC-022'})-[s:SUPERSEDES]->(t:Decision {id:'DEC-014'}) "
                     "SET s.state = 'approved', s.decided_at = '2026-12-01T00:00:00Z', t.status = 'superseded', p.status = $st",
            {"st": status})
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         found = {(p["kind"], tuple(p["entities"])) for p in c.get("/api/integrity").json()["problems"]}
         assert ("approved_successor_not_in_force", ("DEC-022", "DEC-014")) in found
         assert c.get("/api/decisions/DEC-014").json()["supersessions"]["in_force"] is None

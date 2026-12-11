@@ -10,6 +10,7 @@ from __future__ import annotations
 from backend.repositories.graph_repository import GraphRepository
 from backend.services.freshness import _dt
 from backend.services.history import now_iso
+from backend.services.review import is_acceptance, is_dated, is_human
 
 TERMINAL = {"superseded", "rejected"}
 EDGE_STATES = {"proposed", "approved", "rejected"}
@@ -24,10 +25,10 @@ def check(inputs: dict, now: str) -> list[dict]:
     approved = [r for r in inputs["supersessions"] if r["edge"].get("state") == "approved"]
     status = {d["id"]: d["status"] for d in inputs["decisions"]}
 
-    # A successor is in force only if it was ever accepted (status alone can be corrupted to
+    # A successor is in force only if it was validly accepted (status alone can be corrupted to
     # under_review or contested on a decision that never was). Without event inputs, use status.
     events = inputs.get("state_events")
-    accepted = {e["decision_id"] for e in events if e.get("to_state") == "accepted"} if events is not None else None
+    accepted = {e["decision_id"] for e in events if is_acceptance(e)} if events is not None else None
     for r in inputs["supersessions"]:
         pair, state = [r["from_id"], r["to_id"]], r["edge"].get("state")
         if r["from_id"] == r["to_id"]:
@@ -37,12 +38,27 @@ def check(inputs: dict, now: str) -> list[dict]:
             problems.append(_problem("invalid_edge_state", "error", pair,
                                      f"The supersession {r['from_id']} -> {r['to_id']} has state {state!r}; it must be one of "
                                      f"proposed, approved or rejected, so it is ignored everywhere until corrected."))
+        if state == "approved" and not is_human(r["edge"]):
+            problems.append(_problem("untrusted_supersession_approval", "error", pair,
+                                     f"The supersession {r['from_id']} -> {r['to_id']} is approved, but the approval is recorded "
+                                     f"as written by {r['edge'].get('actor_kind') or 'an unknown kind'} (origin "
+                                     f"{r['edge'].get('origin')!r}), not a person. It replaces nothing: in force and "
+                                     f"reassessment ignore it until a person confirms or revokes it "
+                                     f"(POST /api/supersessions/{r['from_id']}/{r['to_id']}/resolve)."))
         if state == "approved" and (r["from_status"] in ("proposed", "rejected")
                                     or (accepted is not None and r["from_id"] not in accepted)):
             problems.append(_problem("approved_successor_not_in_force", "error", pair,
                                      f"{r['from_id']} is recorded as the approved successor of {r['to_id']}, but {r['from_id']} is "
                                      f"{r['from_status']} and was never accepted. Nothing on this line can be named as in force "
                                      f"until corrected."))
+
+    # The same rule as role and in force: an accepted or contested status needs a valid acceptance.
+    if accepted is not None:
+        for d in inputs["decisions"]:
+            if d["status"] in ("accepted", "contested") and d["id"] not in accepted:
+                problems.append(_problem("status_without_acceptance", "error", [d["id"]],
+                                         f"{d['id']} is {d['status']}, but it has no valid acceptance (a dated StateEvent "
+                                         f"to accepted by a person). It is treated as a proposal and is not in force."))
 
     # cycles: a decision reachable from itself along approved edges (newer -> older)
     older: dict[str, set[str]] = {}
@@ -122,9 +138,10 @@ def check(inputs: dict, now: str) -> list[dict]:
                                      f"{ev['id']} has no recorded_at, so it is never counted as new contradicting evidence and "
                                      f"'known as of' views cannot place it."))
     for se in inputs.get("state_events", []):
-        if not se.get("effective_at"):
+        if not is_dated(se):
+            what = "no effective_at" if not se.get("effective_at") else f"an unreadable effective_at ({se['effective_at']!r})"
             problems.append(_problem("missing_timestamp", "error", [se["decision_id"], se["id"]],
-                                     f"State event {se['id']} of {se['decision_id']} has no effective_at; it is left out of "
+                                     f"State event {se['id']} of {se['decision_id']} has {what}; it is left out of "
                                      f"status history, assessments and 'as of' views."))
     for m in inputs.get("migrations", []):
         for iid in m.get("skipped") or []:

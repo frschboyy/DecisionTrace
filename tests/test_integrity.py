@@ -23,12 +23,12 @@ def db_path(tmp_path):
 
 @pytest.fixture()
 def client(db_path):
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         yield c
 
 
 def seeded(db_path):
-    with TestClient(create_app(db_path)):
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)):
         pass
 
 
@@ -69,7 +69,7 @@ def state_events(c):
 def test_concurrent_acceptance_of_competing_proposals_admits_one(db_path):
     seeded(db_path)
     add_proposal(db_path, "DEC-060", "DEC-014", "Competing replacement")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         before = state_events(c)
         status_before = {d: c.get(f"/api/decisions/{d}").json()["decision"]["status"] for d in ("DEC-022", "DEC-060")}
         codes = race(lambda: act(c, "DEC-022", "accept_proposal").status_code,
@@ -121,11 +121,13 @@ def test_conditional_writes_refuse_a_stale_snapshot(db_path):
         repo = GraphRepository(g)
         with pytest.raises(LookupError):  # DEC-014 is accepted, not proposed
             repo.append_event(decision_id="DEC-014", id="SE-9999", seq=9999, from_state="proposed", to_state="accepted",
-                              effective_at="2026-12-01T00:00:00Z", recorded_at="2026-12-01T00:00:00Z", actor=ACTOR,
+                              effective_at="2026-12-01T00:00:00Z", recorded_at="2026-12-01T00:00:00Z", actor=ACTOR, actor_kind="human",
                               reason="stale", origin="review", action="accept_proposal")
-        repo.set_supersession_state("DEC-022", "DEC-014", "proposed", "approved", "2026-12-01T00:00:00Z", ACTOR, "first")
+        repo.set_supersession_state("DEC-022", "DEC-014", "proposed", "approved", "2026-12-01T00:00:00Z", ACTOR, "first",
+                                  actor_kind="human", origin="review")
         with pytest.raises(LookupError):  # a second approved successor is refused
-            repo.set_supersession_state("DEC-060", "DEC-014", "proposed", "approved", "2026-12-01T00:00:00Z", ACTOR, "second")
+            repo.set_supersession_state("DEC-060", "DEC-014", "proposed", "approved", "2026-12-01T00:00:00Z", ACTOR, "second",
+                                      actor_kind="human", origin="review")
     finally:
         g.close()
 
@@ -149,7 +151,7 @@ def test_failed_metadata_event_rolls_back_the_field(client, monkeypatch):
 
 def test_concurrent_evidence_supersession_is_409_not_500(db_path):
     seeded(db_path)
-    with TestClient(create_app(db_path), raise_server_exceptions=False) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True), raise_server_exceptions=False) as c:
         codes = race(*[lambda: c.post("/api/evidence/EV-02/supersede",
                                       json={"actor": ACTOR, "reason": "Replaced by a newer run."}).status_code for _ in range(8)])
         assert sorted(codes) == [200] + [409] * 7
@@ -206,10 +208,10 @@ def lineage(c, dec):
 
 def test_lineage_orders_by_supersession_not_creation(db_path):
     seeded(db_path)
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-022", "accept_proposal").status_code == 200
     add_proposal(db_path, "DEC-050", "DEC-022", "Long-running draft", at="2026-01-05T09:00:00Z")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-050", "accept_proposal").status_code == 200
         l = lineage(c, "DEC-014")
         assert [d["id"] for d in l["decisions"]] == ["DEC-014", "DEC-022", "DEC-050"]
@@ -223,7 +225,7 @@ def test_merge_is_not_flattened_and_pending_is_scoped(db_path):
     add_proposal(db_path, "DEC-060", "DEC-031", "Merge identifiers and telemetry")
     cypher(db_path, "MATCH (a:Decision {id:'DEC-060'}),(b:Decision {id:'DEC-014'}) "
                     "CREATE (a)-[:SUPERSEDES {state:'proposed', proposed_at:'2026-11-01T09:00:00Z', rationale:'merge'}]->(b)")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         assert act(c, "DEC-060", "accept_proposal").status_code == 200
         l = lineage(c, "DEC-031")
         by = {d["id"]: d for d in l["decisions"]}
@@ -241,7 +243,7 @@ def test_branch_is_reported_as_an_integrity_problem(db_path):
     seeded(db_path)
     cypher(db_path, "MATCH (a:Decision {id:'DEC-031'}),(b:Decision {id:'DEC-003'}) "
                     "CREATE (a)-[:SUPERSEDES {state:'approved', proposed_at:'2026-04-01T00:00:00Z', decided_at:'2026-04-02T00:00:00Z'}]->(b)")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         l = lineage(c, "DEC-003")
         kinds = {p["kind"] for p in l["integrity"]}
         assert "multiple_successors" in kinds
@@ -280,6 +282,6 @@ def test_migration_events_never_become_an_approver(db_path):
     cypher(db_path, "MATCH (e:ReviewEvent {kind:'supersession'}) SET e.actor = 'migration', e.origin = 'migration'")
     cypher(db_path, "MATCH (d:Decision {id:'DEC-003'})-[:HAS_STATE_EVENT]->(e:StateEvent {to_state:'superseded'}) "
                     "SET e.origin = 'migration'")
-    with TestClient(create_app(db_path)) as c:
+    with TestClient(create_app(db_path, "ledgerline-billing", seed_demo=True)) as c:
         t = lineage(c, "DEC-009")["transitions"][0]
         assert t["approved_by"] == {"name": None, "basis": "unknown", "event_id": None}

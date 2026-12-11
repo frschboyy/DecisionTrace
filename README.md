@@ -67,7 +67,7 @@ flowchart LR
 | Models | `backend/models/schemas.py` | Pydantic response and request models. |
 | Repositories | `backend/repositories/` | Every Cypher statement, all parameterised. |
 | Services | `backend/services/` | Impact paths, supersession reassessment, review-queue derivation, review actions and acknowledgements, as-of reconstruction, source integrity checks. |
-| API | `backend/api/app.py` | Read-only endpoints plus five writes: `POST /api/decisions/{id}/review`, `POST /api/decisions/{id}/evidence/{evidence_id}/acknowledge`, `POST /api/decisions/{id}/stewardship` (owner, next review date), `POST /api/evidence/{id}/supersede` and `POST /api/evidence/{id}/retract-supersession`. Every write checks its preconditions and writes inside one transaction (a conflicting concurrent write gets 409 and nothing is applied) and appends an event. `GET /api/integrity` is a read-only graph integrity report, summarised in `/api/health`. No arbitrary Cypher is accepted. |
+| API | `backend/api/app.py` | Read-only endpoints plus six writes: `POST /api/decisions/{id}/review`, `POST /api/decisions/{id}/evidence/{evidence_id}/acknowledge`, `POST /api/decisions/{id}/stewardship` (owner, next review date), `POST /api/evidence/{id}/supersede`, `POST /api/evidence/{id}/retract-supersession` and `POST /api/supersessions/{from}/{to}/resolve` (a person confirms or revokes a supersession approved by a system; no UI yet). Every write checks its preconditions and writes inside one transaction (a conflicting concurrent write gets 409 and nothing is applied) and appends an event. `GET /api/integrity` is a read-only graph integrity report, summarised in `/api/health`. No arbitrary Cypher is accepted. |
 | Upgrade | `backend/database/migrate.py` | Additive, idempotent upgrade of stores created by an earlier version (fills `Evidence.recorded_at` and supersession history, and adds missing demo issues once: a `Migration` marker node records that step, so a deleted issue is never resurrected and an issue whose decision is missing is skipped and reported). |
 | Seed | `backend/seed/` | A deterministic demo project. Evidence anchors are computed from the real source files. |
 | Frontend | `frontend/` | Seven routes (Overview, Decisions, Evidence graph, Impact analysis, Review queue, Sources, History), a global inspector drawer addressable by URL (`?inspect=ID`), and a command palette. |
@@ -279,7 +279,17 @@ npm --prefix frontend run dev
 
 Open **http://localhost:5173**. The Vite dev server proxies `/api` to port 8000. The API docs are at http://127.0.0.1:8000/docs.
 
-Set `DECISIONTRACE_DB` to use a different store file.
+Store configuration (validated at startup; a mistake stops the server with a `ConfigError`):
+
+| Set | Project | Store | Demo seed and demo upgrades |
+|-----|---------|-------|-----------------------------|
+| nothing | Ledgerline demo | `data/decisiontrace.rl` | yes (seeded when empty) |
+| `DECISIONTRACE_PROJECT=acme-api` | `acme-api` | `data/projects/acme-api.rl` | never |
+| `DECISIONTRACE_PROJECT=acme-api` + `DECISIONTRACE_DB=D:/stores/acme.rl` | `acme-api` | that path | never |
+| `DECISIONTRACE_PROJECT=ledgerline-billing` + `DECISIONTRACE_DB=...` | Ledgerline demo | that path (outside `data/`, or the canonical store) | only if it is the canonical store; a copy elsewhere is opened as it is |
+| `DECISIONTRACE_DB` alone | refused | | |
+
+A project id is lower-case letters, digits, `-` and `_` (max 64, not a Windows device name such as `con`). A non-demo store given with `DECISIONTRACE_DB` may not sit in `data/` outside `data/projects/`, where the demo store and its backups live, nor be one of them by another name (hard link, symlink, `\\?\` path); the demo identity may use only `data/decisiontrace.rl` inside `data/`. `data/projects` must be a real folder, not a symlink or junction. `python -m backend.seed.seed` refuses to run for a non-demo project. The active project and store are logged at startup and shown in `/api/health`.
 
 ### 5. Test
 
