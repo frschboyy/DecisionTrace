@@ -5,7 +5,7 @@ import { useTimeline, type Status, type Timeline } from '../api'
 import {
   Button, EntityLink, ErrorState, Mono, SectionHeader, Skeleton, STATUS, StateText, StatusBadge, cx, fmtDate, fmtDateTime,
 } from '../components/ui'
-import { reviewEventSummary } from '../components/Maintenance'
+import { ActorName, reviewEventSummary } from '../components/Maintenance'
 
 const DAY = 86_400_000
 const toDay = (iso: string) => iso.slice(0, 10)
@@ -158,7 +158,7 @@ export default function HistoryPage() {
               </div>
             </section>
             <section aria-labelledby="log">
-              <SectionHeader id="log" title="Event log" count={data.events.length + data.review_events.length}>
+              <SectionHeader id="log" title="Status events" count={data.events.length}>
                 <span className="font-mono text-2xs text-fg-4">append-only</span>
               </SectionHeader>
               <ol className="mt-1 space-y-px">
@@ -177,36 +177,41 @@ export default function HistoryPage() {
                             <span className="text-fg-3">{e.from_state ? `${STATUS[e.from_state].label} → ${STATUS[e.to_state].label}` : 'created'}</span>
                             <span className="ml-auto font-mono text-2xs text-fg-4">{fmtDateTime(e.effective_at)}</span>
                           </div>
-                          <div className="mt-0.5 text-xs text-fg-2">{e.actor}{e.origin === 'review' && <span className="text-accent"> · review action</span>} — <span className="text-fg-3">{e.reason}</span></div>
+                          <div className="mt-0.5 text-xs text-fg-2"><ActorName e={e} />{e.origin === 'review' && <span className="text-accent"> · review action</span>} — <span className="text-fg-3">{e.reason}</span></div>
                         </div>
                       </div>
                     </li>
                   )
                 })}
               </ol>
-              {data.review_events.length > 0 && (
-                <>
-                  <div className="mt-4 mb-1 text-2xs font-semibold uppercase tracking-[0.08em] text-fg-3">Review events: supersessions, acknowledgements, evidence and ownership changes</div>
-                  <ol className="space-y-px">
-                    {[...data.review_events].reverse().map((e) => (
-                      <li key={e.id} className={cx('grid grid-cols-[64px_100px_1fr] gap-3 rounded-md px-3 py-2', e.after_as_of ? 'opacity-35' : 'hover:bg-s2')}>
-                        <Mono className="pt-0.5 text-2xs">{e.id}</Mono>
-                        <span className="font-mono text-2xs text-warn">{reviewEventSummary(e).tag}</span>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            {reviewEventSummary(e).body}
-                            {e.kind !== 'supersession' && e.decision_ids[0] && <><span className="text-fg-3">for</span><EntityLink id={e.decision_ids[0]} label="Decision" showTitle={false} /></>}
-                            <span className="ml-auto font-mono text-2xs text-fg-4">{fmtDateTime(e.effective_at)}</span>
-                          </div>
-                          <div className="mt-0.5 text-xs text-fg-2">{e.actor}{e.reason && <> — <span className="text-fg-3">{e.reason}</span></>}</div>
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                </>
-              )}
             </section>
           </div>
+          {data.review_events.length > 0 && (
+            <section aria-labelledby="review-log">
+              <SectionHeader id="review-log" title="Review events" count={data.review_events.length}>
+                <span className="text-2xs text-fg-4">supersessions, acknowledgements, evidence and ownership changes · append-only</span>
+              </SectionHeader>
+              <div className="mt-1 overflow-hidden rounded-lg border border-line">
+                <div className="grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_140px] gap-4 bg-s1 px-3 py-2 text-left text-2xs uppercase tracking-[0.08em] text-fg-4">
+                  <span>Event</span><span>Kind</span><span>What changed</span><span>Who and why</span><span>When</span>
+                </div>
+                <ol className="divide-y divide-line">
+                  {[...data.review_events].reverse().map((e) => (
+                    <li key={e.id} className={cx('grid grid-cols-[72px_170px_minmax(0,1.3fr)_minmax(0,1.2fr)_140px] items-start gap-4 px-3 py-2.5', e.after_as_of ? 'opacity-35' : 'hover:bg-s2')}>
+                      <Mono className="pt-0.5 text-2xs">{e.id}</Mono>
+                      <span className="font-mono text-2xs text-warn">{reviewEventSummary(e).tag}</span>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                        {reviewEventSummary(e).body}
+                        {e.kind !== 'supersession' && e.decision_ids.length > 0 && <><span className="text-fg-3">for</span>{e.decision_ids.map((id) => <EntityLink key={id} id={id} label="Decision" showTitle={false} />)}</>}
+                      </div>
+                      <div className="min-w-0 text-xs text-fg-2"><ActorName e={e} />{e.reason && <div className="text-fg-3">{e.reason}</div>}</div>
+                      <span className="font-mono text-2xs text-fg-4">{fmtDateTime(e.effective_at)}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </section>
+          )}
         </div>
       )}
     </div>

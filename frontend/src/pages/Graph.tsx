@@ -1,10 +1,10 @@
 import {
-  Background, BaseEdge, EdgeLabelRenderer, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, getBezierPath, useReactFlow,
+  Background, BaseEdge, EdgeLabelRenderer, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, getBezierPath, useNodesInitialized, useReactFlow,
   type Edge, type EdgeProps, type Node, type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/base.css'
 import { Crosshair, ExternalLink, Maximize2, Plus, Undo2, X, ZoomIn, ZoomOut } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { fetchNode, useDecisions, useNeighbourhood, useNode, type GraphEdge, type GraphNode, type Label } from '../api'
 import { NodeSummary, PropertyList, RelationshipList } from '../components/EntityInspector'
@@ -28,8 +28,19 @@ const STRUCTURAL: { type: string; meaning: string }[] = [
 ]
 
 // ---------------------------------------------------------------- layout
+/** Age and replacement signals on an Evidence node (the same states the inspector and decision page show). */
+function evidenceTags(n: GraphNode): { text: string; tone: string; title: string }[] {
+  if (n.label !== 'Evidence') return []
+  const tags = []
+  if (n.supersession) tags.push({ text: `superseded${n.supersession.replacement_id ? ` by ${n.supersession.replacement_id}` : ''}`, tone: 'text-contest', title: n.supersession.reason ?? '' })
+  if (n.freshness?.state === 'stale') tags.push({ text: 'stale', tone: 'text-warn', title: n.freshness.explanation })
+  if (n.freshness?.state === 'due_soon') tags.push({ text: 're-check due', tone: 'text-fg-3', title: n.freshness.explanation })
+  if (n.freshness?.state === 'unknown') tags.push({ text: 'age unknown', tone: 'text-fg-3', title: n.freshness.explanation })
+  return tags
+}
+
 function nodeHeight(n: GraphNode) {
-  return n.label === 'Evidence' ? 92 : n.label === 'Decision' ? 86 : n.label === 'Issue' || n.label === 'PullRequest' ? 82 : 70
+  return n.label === 'Evidence' ? (evidenceTags(n).length ? 106 : 92) : n.label === 'Decision' ? 86 : n.label === 'Issue' || n.label === 'PullRequest' ? 82 : 70
 }
 
 /** Deterministic layered layout: one column per entity type, rows ordered by
@@ -105,6 +116,11 @@ const EntityNode = memo(function EntityNode({ data }: NodeProps<Node<EntityData>
         <div className={cx('absolute right-2 bottom-1.5 font-mono text-[9px] uppercase', (node.status as string) === 'open' ? 'text-accent' : 'text-fg-3')}>● {node.status}</div>
       )}
       {relTone && <div className="absolute right-2 bottom-1.5 font-mono text-[9px] text-warn">● unreviewed</div>}
+      {evidenceTags(node).length > 0 && (
+        <div className="absolute bottom-1.5 left-2.5 flex gap-2 font-mono text-[9px]">
+          {evidenceTags(node).map((t) => <span key={t.text} className={t.tone} title={t.title}>● {t.text}</span>)}
+        </div>
+      )}
     </div>
   )
 })
@@ -201,6 +217,17 @@ function Canvas({ rootId }: { rootId: string }) {
     return () => clearTimeout(t)
   }, [data]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Fit once nodes are measured, and again whenever the canvas itself is resized (layout settling,
+  // window or panel changes), so the first view always shows the whole neighbourhood.
+  const nodesReady = useNodesInitialized()
+  const wrap = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!nodesReady || focusParam || !wrap.current) return
+    const ro = new ResizeObserver(() => rf.fitView({ padding: 0.06 }))
+    ro.observe(wrap.current)
+    return () => ro.disconnect()
+  }, [nodesReady]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const expand = async (id: string) => {
     setExpanding(true)
     try {
@@ -222,7 +249,7 @@ function Canvas({ rootId }: { rootId: string }) {
   const counts = allNodes.reduce<Record<string, number>>((acc, n) => ({ ...acc, [n.label]: (acc[n.label] ?? 0) + 1 }), {})
   return (
     <div className="flex min-h-0 flex-1">
-      <div className="relative min-w-0 flex-1">
+      <div ref={wrap} className="relative min-w-0 flex-1">
         <ReactFlow nodes={rfNodes} edges={rfEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
           onNodeClick={(_, n) => { setSelected(n.id); setSelectedEdge(null) }}
           onEdgeClick={(_, e) => selectEdge(e.id)}
@@ -330,7 +357,7 @@ function Legend() {
     { label: 'proposed', color: EDGE_COLOR.SUPERSEDES, dash: true, title: 'SUPERSEDES {state: proposed}: not approved' },
   ]
   return (
-    <div className="ml-auto flex items-center gap-3 text-2xs text-fg-3">
+    <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-2xs text-fg-3">
       {items.map((r) => (
         <span key={r.label} className="inline-flex items-center gap-1.5 font-mono" title={r.title}>
           <svg width="18" height="6" aria-hidden><line x1="0" y1="3" x2="18" y2="3" stroke={r.color} strokeWidth="1.6" strokeDasharray={r.dash ? '4 3' : undefined} /></svg>{r.label}
@@ -355,7 +382,7 @@ export default function GraphPage() {
   const current = decisions?.find((d) => d.id === id)
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-6">
+      <div className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line px-6 py-2">
         <h1 className="text-md font-semibold whitespace-nowrap text-fg" title="Neighbourhood of one decision: lineage to the left, downstream work to the right.">Evidence graph</h1>
         <span className="h-5 w-px bg-line" />
         <label className="flex items-center gap-2 text-xs whitespace-nowrap text-fg-3">

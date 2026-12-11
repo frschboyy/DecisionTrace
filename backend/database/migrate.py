@@ -43,7 +43,8 @@ def upgrade(graph: Graph) -> dict[str, int]:
         created = 0
         for row in g.query(_UNTRACKED_SUPERSESSIONS):
             edge = row["edge"]
-            steps = [(None, "proposed", edge["proposed_at"], "propose")]
+            # A step whose timestamp is missing is skipped, never invented; the integrity check reports it.
+            steps = [(None, "proposed", edge["proposed_at"], "propose")] if edge.get("proposed_at") else []
             if edge.get("state") in ("approved", "rejected") and edge.get("decided_at"):
                 steps.append(("proposed", edge["state"], edge["decided_at"], "accept_proposal" if edge["state"] == "approved" else "reject_proposal"))
             for frm, to, at, action in steps:

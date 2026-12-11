@@ -16,21 +16,31 @@ const REASON: Record<string, { label: string; tone: string }> = {
   status_under_review: { label: 'Under review', tone: 'text-warn border-warn/40' },
   orphaned_proposal: { label: 'Orphaned proposal', tone: 'text-bad border-bad/40' },
   review_overdue: { label: 'Review overdue', tone: 'text-bad border-bad/40' },
+  review_due_today: { label: 'Review due today', tone: 'text-warn border-warn/40' },
   review_due_soon: { label: 'Review due soon', tone: 'text-warn border-warn/40' },
   evidence_freshness: { label: 'Evidence needs re-check', tone: 'text-warn border-warn/40' },
+  proposal_evidence: { label: "Proposal's evidence needs re-check", tone: 'text-warn border-warn/40' },
 }
 
 export const KIND: Record<ReviewItem['kind'], { label: string; question: (id: string) => string }> = {
-  proposal_review: { label: 'Proposal review', question: (id) => `Should ${id} be replaced?` },
+  proposal_review: { label: 'Replacement proposed', question: (id) => `Should ${id} be replaced?` },
   reconsideration: { label: 'Existing decision · reconsideration', question: (id) => `Does ${id} still hold?` },
   orphaned_proposal: { label: 'Orphaned proposal', question: (id) => `What happens to ${id}?` },
 }
 
-function Reasons({ reasons }: { reasons: string[] }) {
+/** "Replacement proposed · DEC-014 in force": the item is about the decision in force, not a proposal. */
+export function kindLabel(item: Pick<ReviewItem, 'kind' | 'target_in_force' | 'decision'>) {
+  return item.kind === 'proposal_review' && item.target_in_force ? `${KIND[item.kind].label} · ${item.decision.id} in force` : KIND[item.kind].label
+}
+
+/** The lead (most urgent) reason first and emphasised; it decides the item's place in the queue. */
+function Reasons({ reasons, lead }: { reasons: string[]; lead?: string }) {
+  const ordered = lead ? [lead, ...reasons.filter((r) => r !== lead)] : reasons
   return (
     <div className="flex flex-wrap gap-1.5">
-      {reasons.map((r) => (
-        <span key={r} className={cx('inline-flex items-center gap-1 rounded border px-1.5 py-px text-2xs font-medium', REASON[r]?.tone)}>
+      {ordered.map((r) => (
+        <span key={r} title={r === lead ? 'Most urgent reason: decides the order of the queue' : undefined}
+          className={cx('inline-flex items-center gap-1 rounded border px-1.5 py-px text-2xs', r === lead ? 'font-semibold bg-s3' : 'font-medium opacity-80', REASON[r]?.tone)}>
           {r === 'competing_proposal' ? <GitCompareArrows size={11} /> : r === 'orphaned_proposal' ? <Link2Off size={11} /> : <TriangleAlert size={11} />}{REASON[r]?.label ?? r}
         </span>
       ))}
@@ -147,6 +157,12 @@ function Comparison({ item, index, setIndex }: { item: ReviewItem; index: number
         <DecisionColumn role="Proposal · not approved" decision={proposal.decision} claims={proposal.claims} />
       </div>
       <p className="text-xs text-fg-3"><span className="text-fg-4">Proposal rationale (on the edge):</span> {proposal.edge.rationale}</p>
+      {proposal.evidence_concerns.some((c) => c.needs_review) && (
+        <div className="pt-1">
+          <div className="mb-1 text-2xs text-fg-4">Evidence behind the proposal <span className="font-mono">{proposal.decision.id}</span>: check it before accepting.</div>
+          <EvidenceConcerns concerns={proposal.evidence_concerns} />
+        </div>
+      )}
     </section>
   )
 }
@@ -160,7 +176,7 @@ function Workspace({ item }: { item: ReviewItem }) {
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <header className="border-b border-line px-8 pt-5 pb-4">
-        <div className="flex flex-wrap items-center gap-3"><Mono>{item.id}</Mono><span className="text-2xs font-semibold uppercase tracking-[0.08em] text-fg-3">{KIND[item.kind].label}</span><Reasons reasons={item.reasons} /><span className="ml-auto text-2xs text-fg-4">opened {fmtDate(item.opened_at)}</span></div>
+        <div className="flex flex-wrap items-center gap-3"><Mono>{item.id}</Mono><span className="text-2xs font-semibold uppercase tracking-[0.08em] text-fg-3">{kindLabel(item)}</span><Reasons reasons={item.reasons} lead={item.lead_reason} /><span className="ml-auto text-2xs text-fg-4">opened {fmtDate(item.opened_at)}</span></div>
         <h1 className="mt-2 text-lg font-semibold text-fg">{KIND[item.kind].question(d.id)}</h1>
         <p className="mt-0.5 max-w-4xl text-sm text-fg-3">{item.explanation} Nothing changes until a reviewer acts.</p>
       </header>
@@ -212,11 +228,11 @@ function Workspace({ item }: { item: ReviewItem }) {
           </section>
         )}
 
-        {item.stewardship && (item.stewardship.schedule === 'overdue' || item.stewardship.schedule === 'due_soon') && (
+        {item.stewardship && (item.stewardship.schedule === 'overdue' || item.stewardship.schedule === 'due_today' || item.stewardship.schedule === 'due_soon') && (
           <div className="rounded-md border border-line bg-s2 px-4 py-3 text-sm text-fg-2">
-            Scheduled review: <span className="font-mono">{fmtDate(item.stewardship.next_review_at)}</span> ({item.stewardship.schedule === 'overdue' ? <span className="text-bad">overdue</span> : <span className="text-warn">due soon</span>}).
+            Scheduled review: <span className="font-mono">{fmtDate(item.stewardship.next_review_at)}</span> ({item.stewardship.schedule === 'overdue' ? <span className="text-bad">overdue</span> : <span className="text-warn">{item.stewardship.schedule === 'due_today' ? 'due today' : 'due soon'}</span>}).
             {' '}Owner: <span className="text-fg">{item.stewardship.owner ?? 'none'}</span>. Last assessed {item.stewardship.last_assessed ? `${fmtDate(item.stewardship.last_assessed.effective_at)} by ${item.stewardship.last_assessed.actor}` : 'never'}.
-            <div className="mt-0.5 text-xs text-fg-3">Reaffirming, keeping under review or contesting counts as the review. Nothing changes automatically.</div>
+            <div className="mt-0.5 text-xs text-fg-3">Reaffirming or contesting it counts as the review. Keeping it under review defers the decision and leaves the review open. Nothing changes automatically.</div>
           </div>
         )}
         {item.stewardship && <EvidenceConcerns concerns={item.stewardship.evidence_concerns} compact />}
@@ -278,7 +294,7 @@ export default function ReviewsPage() {
       <aside className="flex w-[280px] shrink-0 flex-col border-r border-line bg-s1 2xl:w-[300px]" aria-label="Review queue">
         <div className="border-b border-line px-4 py-3">
           <div className="text-sm font-semibold text-fg">Review queue</div>
-          <p className="mt-0.5 text-2xs text-fg-3">Derived from the graph: pending proposals, unacknowledged contradicting evidence, open reviews, orphaned proposals, due or overdue scheduled reviews, and supporting evidence that went stale or was superseded.</p>
+          <p className="mt-0.5 text-2xs text-fg-3">Derived from the graph: pending proposals, unacknowledged contradicting evidence, open reviews, orphaned proposals, due or overdue scheduled reviews, and supporting evidence that went stale or was superseded. Most urgent first: overdue reviews, then contradicting evidence, then proposals, then reviews due soon, then evidence to re-check.</p>
         </div>
         <ul className="flex-1 overflow-y-auto">
           {data.map((r) => {
@@ -288,9 +304,9 @@ export default function ReviewsPage() {
                 <Link to={`/reviews/${r.decision.id}`} className={cx('relative block border-b border-line px-4 py-3', active ? 'bg-s3' : 'hover:bg-s2')} aria-current={active ? 'page' : undefined}>
                   {active && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
                   <div className="flex items-center justify-between"><Mono className={active ? 'text-accent' : undefined}>{r.decision.id}</Mono><StatusBadge status={r.decision.status} size="xs" /></div>
-                  <div className="mt-0.5 text-2xs font-semibold uppercase tracking-[0.06em] text-fg-4">{KIND[r.kind].label}</div>
+                  <div className="mt-0.5 text-2xs font-semibold uppercase tracking-[0.06em] text-fg-4">{kindLabel(r)}</div>
                   <div className="mt-1 text-sm leading-snug text-fg-2">{r.decision.title}</div>
-                  <div className="mt-2"><Reasons reasons={r.reasons} /></div>
+                  <div className="mt-2"><Reasons reasons={r.reasons} lead={r.lead_reason} /></div>
                   <div className="mt-1.5 text-2xs text-fg-4">opened {fmtRelative(r.opened_at)}</div>
                 </Link>
               </li>

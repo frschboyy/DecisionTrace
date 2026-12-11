@@ -61,7 +61,7 @@ def test_policy_is_configurable(monkeypatch):
     assert evidence_freshness({"observed_at": "2026-01-01T00:00:00Z"}, "benchmark", "2030-01-01T00:00:00Z")["state"] == "no_policy"
 
 
-def test_stale_supporting_evidence_flags_but_never_invalidates(client):
+def test_stale_supporting_evidence_flags_but_never_invalidates(client, clock):
     d = client.get("/api/decisions/DEC-014").json()
     assert evidence(d, "EV-02")["freshness"]["state"] == "stale"  # March 2026 benchmark, 180-day policy
     assert evidence(d, "EV-01")["freshness"]["state"] == "no_policy"  # ADR text has no expiry
@@ -76,7 +76,7 @@ def test_stale_supporting_evidence_flags_but_never_invalidates(client):
     assert "DEC-031" not in queue(client)
 
 
-def test_reaffirming_counts_as_assessment_but_keeps_the_flag_visible(client):
+def test_reaffirming_counts_as_assessment_but_keeps_the_flag_visible(client, clock):
     r = act(client, "DEC-014", "reaffirm", reason="Re-ran the benchmark mentally; still holds.", acknowledge_evidence=["EV-04"])
     assert r.status_code == 200, r.text
     d = client.get("/api/decisions/DEC-014").json()
@@ -117,7 +117,7 @@ def test_supersede_evidence_validation(client):
 def test_ownership_and_authorship_are_distinct(client):
     s = client.get("/api/decisions/DEC-022").json()["stewardship"]
     assert s["owner"] == "Nora Alvarez" and s["created_by"] == "Nora Alvarez"
-    assert s["last_assessed"]["actor"] == "Maya Chen"  # moved to under_review by a reviewer
+    assert s["last_assessed"] is None  # moved to under_review only: a deferral concludes nothing (F7)
     r = steward(client, "DEC-022", owner="Architecture Lead", reason="Handover after re-org.")
     assert r.status_code == 200, r.text
     ev = r.json()["review_events"][0]
@@ -127,30 +127,42 @@ def test_ownership_and_authorship_are_distinct(client):
     assert s["owner"] == "Architecture Lead" and s["created_by"] == "Nora Alvarez"  # author unchanged
 
 
-def test_review_schedule_overdue_due_soon_and_cleared_without_status_change(client):
+def test_review_schedule_due_soon_today_overdue_and_cleared_without_status_change(client, clock):
     before = client.get("/api/history").json()["events"]
-    r = steward(client, "DEC-031", next_review_at="2026-06-01")
+    r = steward(client, "DEC-031", next_review_at="2026-12-20")
     assert r.status_code == 200 and r.json()["review_events"][0]["reason"] == ""  # reason optional
+    assert queue(client)["DEC-031"]["reasons"] == ["review_due_soon"]
+    clock.set("2026-12-20T23:30:00Z")  # due through the whole UTC day
+    assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] == "due_today"
+    assert queue(client)["DEC-031"]["reasons"] == ["review_due_today"]
+    clock.set("2026-12-21T00:00:01Z")
     d = client.get("/api/decisions/DEC-031").json()
     assert d["stewardship"]["schedule"] == "overdue" and d["decision"]["status"] == "accepted"
     assert queue(client)["DEC-031"]["reasons"] == ["review_overdue"]
     assert client.get("/api/history").json()["events"] == before  # no status event was appended
 
-    from datetime import date, timedelta
-    soon = (date.today() + timedelta(days=5)).isoformat()
-    ev = steward(client, "DEC-031", next_review_at=soon, reason="Moved to next guild meeting.").json()["review_events"][0]
-    assert ev["previous_value"] == "2026-06-01T00:00:00Z" and ev["new_value"] == f"{soon}T00:00:00Z"
+    ev = steward(client, "DEC-031", next_review_at="2026-12-26", reason="Moved to next guild meeting.").json()["review_events"][0]
+    assert ev["previous_value"] == "2026-12-20T00:00:00Z" and ev["new_value"] == "2026-12-26T00:00:00Z"
     assert queue(client)["DEC-031"]["reasons"] == ["review_due_soon"]
-    far = (date.today() + timedelta(days=90)).isoformat()
-    steward(client, "DEC-031", next_review_at=far)
+    steward(client, "DEC-031", next_review_at="2027-06-01")
     assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] == "scheduled"
     assert "DEC-031" not in queue(client)
     steward(client, "DEC-031", next_review_at=None)
     assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] is None
 
 
-def test_overdue_review_is_satisfied_by_an_assessment(client):
-    steward(client, "DEC-031", next_review_at="2026-06-01")
+def test_past_review_dates_are_rejected_and_today_is_allowed(client, clock):
+    r = steward(client, "DEC-031", next_review_at="2026-12-10")
+    assert r.status_code == 422 and "past" in r.json()["detail"]
+    assert steward(client, "DEC-031", next_review_at="2001-01-01").status_code == 422
+    assert steward(client, "DEC-031", next_review_at="2026-12-11").status_code == 200
+    assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] == "due_today"
+
+
+def test_overdue_review_is_satisfied_by_an_assessment(client, clock):
+    steward(client, "DEC-031", next_review_at="2026-12-20")
+    clock.set("2026-12-22T10:00:00Z")
+    assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] == "overdue"
     assert act(client, "DEC-031", "reaffirm", reason="Still the right standard.").status_code == 200
     assert client.get("/api/decisions/DEC-031").json()["stewardship"]["schedule"] == "done"
     assert "DEC-031" not in queue(client)

@@ -6,7 +6,7 @@ import { useDecision, useDecisions, useOverview, type Claim, type DecisionDetail
 import { sourceHref, useInspector } from '../components/inspector-context'
 import { ACTION_META, ReviewDialog, pendingFor, type PendingAction } from '../components/ReviewDialog'
 import {
-  EvidenceConcerns, FreshnessBadge, LineageView, StewardshipDialog, StewardshipFields, SupersededTag, reviewEventSummary,
+  ActorName, EvidenceConcerns, FreshnessBadge, LineageView, StewardshipDialog, StewardshipFields, SupersededTag, reviewEventSummary,
 } from '../components/Maintenance'
 import {
   AckBadge, Button, Confidence, EntityLink, Empty, ErrorState, Mono, RelationTag, ReviewStatus, SectionHeader, Skeleton, STATUS, StatusBadge,
@@ -115,7 +115,10 @@ function SupersessionBanner({ detail }: { detail: DecisionDetail }) {
     else if (s.edge.state === 'approved') banners.push(
       <div key={`in-${s.decision.id}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-line bg-s2 px-4 py-3 text-sm text-fg-2">
         <StatusBadge status="superseded" /> Superseded by <EntityLink id={s.decision.id} label="Decision" title={s.decision.title} /> on <Mono>{fmtDate(s.edge.decided_at)}</Mono>
-        {s.edge.decided_by && <span className="text-xs text-fg-3">· approved by {s.edge.decided_by}</span>}
+        {(() => {
+          const a = detail.lineage.transitions.find((t) => t.from === s.decision.id && t.to === detail.decision.id)?.approved_by
+          return <span className="text-xs text-fg-3">· approved by {a?.name ?? <span className="italic" title="No record names who approved this supersession">Unknown</span>}</span>
+        })()}
         {detail.supersessions.in_force && detail.supersessions.in_force.head.id !== s.decision.id && (
           <span className="w-full text-xs text-fg-3">Now in force: <EntityLink id={detail.supersessions.in_force.head.id} label="Decision" title={detail.supersessions.in_force.head.title} /> <span className="font-mono text-fg-4">({[...detail.supersessions.in_force.chain].reverse().join(' → ')})</span></span>
         )}
@@ -264,7 +267,7 @@ function Rail({ detail, inline }: { detail: DecisionDetail; inline?: boolean }) 
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">{reviewEventSummary(e).body}</div>
               <div className="mt-0.5 font-mono text-2xs text-fg-3">{fmtDateTime(e.effective_at)}</div>
-              <div className="mt-0.5 text-xs text-fg-2">{e.actor}</div>
+              <div className="mt-0.5 text-xs text-fg-2"><ActorName e={e} /></div>
               {e.reason && <div className="text-xs text-fg-3">{e.reason}</div>}
             </li>
           ) : (
@@ -272,13 +275,40 @@ function Rail({ detail, inline }: { detail: DecisionDetail; inline?: boolean }) 
               <span className="absolute top-1.5 left-0 size-[11px] rounded-full border-2 border-s1" style={{ background: STATUS[e.to_state].color }} />
               <div className="flex items-center gap-1.5"><StatusBadge status={e.to_state} size="xs" /><Mono className="text-2xs">{e.id}</Mono></div>
               <div className="mt-0.5 font-mono text-2xs text-fg-3">{fmtDateTime(e.effective_at)}</div>
-              <div className="mt-0.5 text-xs text-fg-2">{e.actor}{e.origin === 'review' && <span className="ml-1 text-accent">· review</span>}</div>
+              <div className="mt-0.5 text-xs text-fg-2"><ActorName e={e} />{e.origin === 'review' && <span className="ml-1 text-accent">· review</span>}</div>
               <div className="text-xs text-fg-3">{e.reason}</div>
             </li>
           ))}
         </ol>
       </section>
     </aside>
+  )
+}
+
+/** One line summarising everything that needs a person, each item jumping to its details further down,
+ *  so the rationale and claims are not pushed below the fold by a stack of banners. */
+function NeedsAttention({ detail }: { detail: DecisionDetail }) {
+  const { incoming, outgoing } = detail.supersessions
+  const s = detail.stewardship
+  const items: { key: string; text: string; tone: string; target: string }[] = []
+  const proposed = incoming.filter((x) => x.edge.state === 'proposed').map((x) => x.decision.id)
+  if (proposed.length) items.push({ key: 'proposed', text: `${proposed.join(', ')} proposed as replacement (not approved)`, tone: 'text-warn', target: 'attention' })
+  const replaced = incoming.find((x) => x.edge.state === 'approved')
+  if (replaced) items.push({ key: 'superseded', text: `Superseded by ${replaced.decision.id}`, tone: 'text-fg-2', target: 'attention' })
+  if (outgoing.some((x) => x.edge.state === 'proposed')) items.push({ key: 'proposal', text: 'A proposal, not in force', tone: 'text-warn', target: 'attention' })
+  const contra = detail.review?.decision.id === detail.decision.id ? detail.review.challenges.filter((c) => c.relation === 'CONTRADICTS' && c.unreviewed).length : 0
+  if (contra) items.push({ key: 'contra', text: `${contra} unacknowledged contradicting evidence`, tone: 'text-bad', target: 'attention' })
+  if (s.schedule === 'overdue' || s.schedule === 'due_today') items.push({ key: 'schedule', text: `Scheduled review ${s.schedule === 'overdue' ? 'overdue' : 'due today'}`, tone: s.schedule === 'overdue' ? 'text-bad' : 'text-warn', target: 'attention' })
+  const recheck = new Set(s.evidence_concerns.filter((c) => c.needs_review).map((c) => c.evidence_id))
+  if (recheck.size) items.push({ key: 'evidence', text: `${recheck.size} supporting evidence to re-check (${[...recheck].join(', ')})`, tone: 'text-warn', target: 'evidence-concerns' })
+  if (detail.lineage.integrity.length) items.push({ key: 'integrity', text: `${detail.lineage.integrity.length} lineage integrity problem${detail.lineage.integrity.length > 1 ? 's' : ''}`, tone: 'text-bad', target: 'lineage-chain' })
+  if (!items.length) return null
+  const jump = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  return (
+    <nav aria-label="Needs attention" className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border border-line-strong bg-s2 px-4 py-2.5 text-xs">
+      <span className="flex items-center gap-1.5 font-semibold text-fg"><TriangleAlert size={13} className="text-warn" /> Needs attention</span>
+      {items.map((i) => <button key={i.key} onClick={() => jump(i.target)} className={cx('underline-offset-2 hover:underline', i.tone)}>{i.text}</button>)}
+    </nav>
   )
 }
 
@@ -310,25 +340,29 @@ function DecisionDetailView({ id }: { id: string }) {
             <div><dt className="text-fg-4">Status since</dt><dd className="mt-0.5 font-mono text-fg-2">{fmtDate(d.status_changed_at)}</dd></div>
             <div><dt className="text-fg-4">Components</dt><dd className="mt-0.5 flex gap-3">{data.components.map((c) => <EntityLink key={c.id} id={c.id} label="Component" title={c.name} className="text-xs" />)}</dd></div>
           </dl>
-          <div className="mt-5 flex flex-wrap items-center gap-2">
-            <Button size="sm" onClick={() => navigate(`/graph/${d.id}`)}><Network size={13} /> Evidence graph</Button>
-            <Button size="sm" onClick={() => navigate(`/impact/${d.id}`)}><Radar size={13} /> Impact analysis</Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>Edit owner / review date</Button>
-            {data.available_actions.length > 0 && <span className="mx-1 h-5 w-px bg-line" />}
-            {data.available_actions.map((a) => (
-              <Button key={a} size="sm" variant={a === 'accept_proposal' ? 'ok' : a === 'reject_proposal' ? 'danger' : 'ghost'} title={ACTION_META[a].means}
-                onClick={() => setPending(pendingFor(data, a))}>{ACTION_META[a].label}</Button>
-            ))}
+          <div className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" onClick={() => navigate(`/graph/${d.id}`)}><Network size={13} /> Evidence graph</Button>
+              <Button size="sm" onClick={() => navigate(`/impact/${d.id}`)}><Radar size={13} /> Impact analysis</Button>
+              <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>Edit owner / review date</Button>
+            </div>
+            {data.available_actions.length > 0 && (
+              <div role="group" aria-label="Review actions" className="flex flex-wrap items-center gap-2">
+                <span className="text-2xs uppercase tracking-[0.08em] text-fg-4">Review</span>
+                {data.available_actions.map((a) => (
+                  <Button key={a} size="sm" variant={a === 'accept_proposal' ? 'ok' : a === 'reject_proposal' ? 'danger' : 'ghost'} title={ACTION_META[a].means}
+                    onClick={() => setPending(pendingFor(data, a))}>{ACTION_META[a].label}</Button>
+                ))}
+              </div>
+            )}
           </div>
         </header>
         <div className="space-y-7 px-8 py-6">
-          <SupersessionBanner detail={data} />
-          <EvidenceConcerns concerns={data.stewardship.evidence_concerns} />
+          <NeedsAttention detail={data} />
           <section aria-labelledby="rationale">
             <SectionHeader id="rationale" title="Rationale" />
             <p className="mt-1 max-w-3xl text-[14px] leading-relaxed text-fg">{d.rationale}</p>
           </section>
-          <LineageView lineage={data.lineage} current={d.id} />
           <section aria-labelledby="lineage">
             <SectionHeader id="lineage" title="Claims and evidence" count={data.claims.length}>
               <span className="font-mono text-2xs text-fg-4">{evidenceTotal} evidence links · click an item to inspect</span>
@@ -338,6 +372,11 @@ function DecisionDetailView({ id }: { id: string }) {
                 : data.claims.map((c) => <ClaimBlock key={c.id} claim={c} decisionId={d.id} />)}
             </div>
           </section>
+          <div id="attention" className="scroll-mt-4 space-y-2">
+            <SupersessionBanner detail={data} />
+            <EvidenceConcerns concerns={data.stewardship.evidence_concerns} />
+          </div>
+          <LineageView lineage={data.lineage} current={d.id} />
         </div>
         <Rail detail={data} inline />
       </div>

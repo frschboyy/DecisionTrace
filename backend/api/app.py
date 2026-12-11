@@ -22,6 +22,7 @@ from backend.repositories.graph_repository import GraphRepository
 from backend.seed.seed import is_seeded, seed_graph
 from backend.services.explorer import ExplorerService
 from backend.services.history import HistoryService
+from backend.services.integrity import IntegrityService
 from backend.services.review import ReviewError, ReviewService
 
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -34,6 +35,7 @@ class Services:
         self.reviews = ReviewService(self.repo)
         self.explorer = ExplorerService(self.repo, self.reviews)
         self.history = HistoryService(self.repo)
+        self.integrity = IntegrityService(self.repo)
 
 
 def create_app(db_path=None) -> FastAPI:
@@ -66,7 +68,15 @@ def create_app(db_path=None) -> FastAPI:
 
     @api.get("/health")
     def health():
-        return {"ok": True, "relate_version": relate.__version__, "store": str(s().graph.path), "counts": s().repo.counts()}
+        report = s().integrity.report()
+        return {"ok": True, "relate_version": relate.__version__, "store": str(s().graph.path), "counts": s().repo.counts(),
+                "integrity": {k: report[k] for k in ("ok", "errors", "warnings", "summary")}}
+
+    @api.get("/integrity")
+    def integrity():
+        """Read-only graph integrity report: cycles, double supersession, status/edge mismatches,
+        orphaned proposals and missing or inconsistent timestamps. Nothing is repaired."""
+        return s().integrity.report()
 
     @api.get("/overview")
     def overview():
@@ -137,6 +147,17 @@ def create_app(db_path=None) -> FastAPI:
             return s().reviews.supersede_evidence(evidence_id, body.actor, body.reason, body.replacement_id)
         except ReviewError as err:
             raise HTTPException(err.status, str(err))
+
+    @api.post("/evidence/{evidence_id}/retract-supersession")
+    def retract_supersession(evidence_id: str, body: S.RetractSupersessionRequest):
+        try:
+            return s().reviews.retract_evidence_supersession(evidence_id, body.actor, body.reason)
+        except ReviewError as err:
+            raise HTTPException(err.status, str(err))
+
+    @api.get("/evidence/{evidence_id}/replacement-candidates")
+    def replacement_candidates(evidence_id: str):
+        return found(s().reviews.replacement_candidates(evidence_id), f"Evidence {evidence_id}")
 
     @api.get("/nodes/{node_id}", response_model=S.NodeDetail)
     def node(node_id: str):

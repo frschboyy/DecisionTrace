@@ -21,13 +21,14 @@ export interface StateEvent {
 export interface SourceRef { id: string; title: string; kind: string; author?: string; published_at?: string }
 export interface Evidence {
   /** observed_at: when it happened; recorded_at: when the team had it (used for "known as of"). */
-  id: string; excerpt: string; observed_at: string; recorded_at: string; confidence: number; review_status: string
+  id: string; excerpt: string; observed_at?: string | null; recorded_at: string; confidence: number; review_status: string
   anchor: string; section: string; line_start: number; line_end: number; char_start?: number; char_end?: number
 }
 /** Age-based freshness from the source kind's policy. Says nothing about whether the evidence is right. */
 export interface Freshness {
-  state: 'current' | 'due_soon' | 'stale' | 'no_policy'; age_days: number; due_at: string | null
-  review_after_days: number | null; source_kind: string | null; explanation: string
+  /** unknown: the observation date is missing, unreadable or in the future (shown, never treated as stale) */
+  state: 'current' | 'due_soon' | 'stale' | 'no_policy' | 'unknown'; age_days: number | null; due_at: string | null
+  review_after_days: number | null; warn_days?: number | null; source_kind: string | null; explanation: string
 }
 /** Explicitly recorded by a person: newer evidence replaces this one. Its links are kept. */
 export interface EvidenceSupersession { superseded_at: string; superseded_by?: string; reason?: string; replacement_id?: string | null }
@@ -57,10 +58,11 @@ export interface Supersession {
   edge: { state: string; proposed_at: string; decided_at?: string; decided_by?: string; decision_reason?: string; rationale: string }
 }
 export interface ReviewEvent {
-  id: string; seq: number; kind: 'supersession' | 'acknowledgement' | 'metadata_change' | 'evidence_supersession';
+  id: string; seq: number; kind: 'supersession' | 'acknowledgement' | 'metadata_change' | 'evidence_supersession' | 'evidence_supersession_retracted';
   field?: string; previous_value?: string | null; new_value?: string | null; replacement_id?: string | null; from_state?: string | null; to_state: string
   effective_at: string; recorded_at: string; actor: string; reason: string; origin: string; action: string
   edge_from?: string; edge_to?: string; evidence_id?: string; claim_id?: string; relation?: Relation
+  retracted_superseded_at?: string; retracted_reason?: string; retracted_actor?: string
 }
 export type AckState = 'unreviewed' | 'acknowledged' | 'unresolved' | 'resolved'
 
@@ -70,8 +72,9 @@ export interface Challenge {
   acknowledgement: { state: AckState; outcome?: { id: string; action?: string; to_state: Status; effective_at: string } } & Partial<Acknowledgement>
 }
 export interface EvidenceConcern {
-  evidence_id: string; claim_id: string; source: SourceRef; kind: 'stale' | 'due_soon' | 'superseded' | 'unverified'
-  since: string; needs_review: boolean; explanation: string
+  evidence_id: string; claim_id: string; source: SourceRef; kind: 'stale' | 'due_soon' | 'superseded' | 'unverified' | 'unknown_age'
+  since: string | null; needs_review: boolean; explanation: string
+  policy?: { source_kind: string; review_after_days: number; warn_days: number }
 }
 export interface Stewardship {
   owner: string | null
@@ -79,24 +82,33 @@ export interface Stewardship {
   created_by: string | null
   last_assessed: { id: string; effective_at: string; actor: string; to_state: Status; action?: string } | null
   next_review_at: string | null
-  schedule: 'scheduled' | 'due_soon' | 'overdue' | 'done' | null
+  schedule: 'scheduled' | 'due_soon' | 'due_today' | 'overdue' | 'done' | null
   evidence_concerns: EvidenceConcern[]
 }
 export interface LineageDecision {
   id: string; title: string; status: Status; owner?: string | null; created_at: string; status_changed_at: string
   components: { id: string; name: string }[]; evidence: { id: string; relation: Relation }[]; open_issues: string[]
+  replaces: string[]; replaced_by: string[]; on_line: boolean
 }
+/** Who approved a supersession and where that comes from; name is null when it is not known. */
+export interface Approver { name: string | null; basis: 'edge' | 'review_event' | 'state_event' | 'unknown'; event_id: string | null }
 export interface LineageTransition {
   from: string; to: string; state: string; rationale?: string; proposed_at?: string
-  decided_at?: string | null; decided_by?: string | null; decision_reason?: string | null
+  decided_at?: string | null; decided_by?: string | null; decision_reason?: string | null; approved_by?: Approver
 }
-export interface Lineage { decisions: LineageDecision[]; transitions: LineageTransition[]; pending: LineageTransition[] }
+export interface IntegrityProblem { kind: string; decisions: string[]; explanation: string }
+export interface Lineage { decisions: LineageDecision[]; transitions: LineageTransition[]; pending: LineageTransition[]; integrity: IntegrityProblem[] }
 
 export interface ReviewItem {
   id: string
   kind: 'proposal_review' | 'reconsideration' | 'orphaned_proposal'
   decision: Decision & { components: Ref[] }
   reasons: string[]
+  /** the most urgent reason, which decides the item's place in the queue */
+  lead_reason: string
+  priority: number
+  /** proposal_review only: the decision the proposals would replace is accepted and still in force */
+  target_in_force?: boolean
   explanation: string
   orphaned_targets?: { decision: Ref; edge: Supersession['edge']; superseded_by: { decision: Ref; decided_at?: string }[]; explanation: string }[]
   opened_at: string
@@ -106,6 +118,7 @@ export interface ReviewItem {
     edge: Supersession['edge']
     claims: Claim[]
     differences: { subject: string; existing_claim: { id: string; text: string } | null; proposal_claim: { id: string; text: string } }[]
+    evidence_concerns: EvidenceConcern[]
   }[]
   challenges: Challenge[]
   stewardship?: Stewardship
@@ -143,10 +156,25 @@ export interface ReassessmentItem {
   path: PathStep[]
   explanation: string
 }
+/** Open work that depends on a proposal that was rejected (it never replaced anything). */
+export interface RejectedDependency {
+  id: string
+  kind: 'rejected_proposal'
+  issue: Issue
+  decision: Ref & { status_changed_at?: string }
+  targets: Ref[]
+  component: Ref | null
+  pull_requests: (Ref & { status: string; open: boolean })[]
+  path: PathStep[]
+  explanation: string
+}
 export interface Reassessment {
   items: ReassessmentItem[]
+  rejected: RejectedDependency[]
+  /** graph integrity errors that can hide work from this list (cycles, double supersession...) */
+  integrity: { kind: string; severity: string; entities: string[]; explanation: string }[]
   historical: ReassessmentItem[]
-  summary: { issues: number; pull_requests_open: number; superseded_decisions: number; historical: number }
+  summary: { issues: number; pull_requests_open: number; superseded_decisions: number; historical: number; rejected: number }
 }
 
 export interface GraphNode {
@@ -170,13 +198,14 @@ export interface Overview {
   metrics: { accepted: number; awaiting_review: number; contested: number; open_reviews: number; superseded: number; total: number; state_events: number }
   counts: Record<string, number>
   activity: Activity[]
-  reviews: { id: string; kind: ReviewItem['kind']; decision: Ref; reasons: string[]; opened_at: string; proposals: Ref[]; challenge_count: number; open_issue_count: number }[]
+  reviews: { id: string; kind: ReviewItem['kind']; decision: Ref; reasons: string[]; lead_reason?: string; target_in_force?: boolean; opened_at: string; proposals: Ref[]; challenge_count: number; open_issue_count: number }[]
   components: (Ref & { decisions: Ref[]; open_issues: number; open_pull_requests: number; needs_review: boolean; last_change: string | null })[]
 }
 
 export interface SourceListItem {
   id: string; kind: string; title: string; author: string; published_at: string; path: string; content_hash: string
   line_count: number; evidence_count: number; decision_ids: string[]
+  freshness: { stale: number; due_soon: number; unknown: number; superseded: number }
 }
 export interface SourceEvidence extends Evidence {
   freshness?: Freshness; supersession?: EvidenceSupersession | null
@@ -260,6 +289,23 @@ export function useReviewAction() {
         : request<ReviewResult>(`/decisions/${v.decisionId}/review`, {
           method: 'POST', body: JSON.stringify({ action: v.action, actor: v.actor, reason: v.reason, acknowledge_evidence: v.evidenceIds ?? [] }),
         }),
+    onSuccess: () => qc.invalidateQueries(),
+  })
+}
+
+export interface ReplacementCandidate {
+  id: string; excerpt?: string; observed_at?: string | null; source: SourceRef; same_source: boolean; shared_claims: string[]
+}
+export const useReplacementCandidates = (evidenceId: string) =>
+  useQuery({ queryKey: ['replacement-candidates', evidenceId], queryFn: () => request<ReplacementCandidate[]>(`/evidence/${evidenceId}/replacement-candidates`) })
+
+export function useRetractSupersession() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (v: { evidenceId: string; actor: string; reason: string }) =>
+      request<{ evidence: Record<string, unknown>; review_events: ReviewEvent[] }>(`/evidence/${v.evidenceId}/retract-supersession`, {
+        method: 'POST', body: JSON.stringify({ actor: v.actor, reason: v.reason }),
+      }),
     onSuccess: () => qc.invalidateQueries(),
   })
 }

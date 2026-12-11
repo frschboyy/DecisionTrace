@@ -36,6 +36,9 @@ class GraphRepository:
     def superseded_dependencies(self, decision_id: str | None = None) -> list[dict]:
         return self.g.query(Q.SUPERSEDED_DEPENDENCIES, {"decision_id": decision_id})
 
+    def rejected_dependencies(self, decision_id: str | None = None) -> list[dict]:
+        return self.g.query(Q.REJECTED_DEPENDENCIES, {"decision_id": decision_id})
+
     def in_force(self, decision_id: str) -> dict | None:
         return self.g.one(Q.DECISION_IN_FORCE, {"id": decision_id})
 
@@ -52,7 +55,7 @@ class GraphRepository:
     def append_event(self, **params) -> dict:
         row = self.g.one(Q.APPEND_STATE_EVENT, params)
         if row is None:
-            raise LookupError(f"decision {params['decision_id']} not found")
+            raise LookupError(f"decision {params['decision_id']} is no longer {params['from_state']}")
         return row["event"]
 
     def set_supersession_state(self, from_id: str, to_id: str, expected_state: str, state: str, decided_at: str,
@@ -61,7 +64,7 @@ class GraphRepository:
                                                     "state": state, "decided_at": decided_at, "decided_by": decided_by,
                                                     "decision_reason": decision_reason})
         if row is None:
-            raise LookupError(f"no {expected_state} SUPERSEDES edge {from_id} -> {to_id}")
+            raise LookupError(f"no {expected_state} SUPERSEDES edge {from_id} -> {to_id}, or {to_id} already has an approved successor")
         return row["edge"]
 
     def next_review_seq(self) -> int:
@@ -95,6 +98,15 @@ class GraphRepository:
         if row is None:
             raise LookupError(f"evidence {evidence_id} not found or already superseded")
         return row["evidence"]
+
+    def retract_evidence_supersession(self, evidence_id: str) -> dict:
+        row = self.g.one(Q.RETRACT_EVIDENCE_SUPERSESSION, {"id": evidence_id})
+        if row is None:
+            raise LookupError(f"evidence {evidence_id} not found or not superseded")
+        return row["evidence"]
+
+    def replacement_candidates(self, evidence_id: str) -> list[dict]:
+        return self.g.query(Q.REPLACEMENT_CANDIDATES, {"id": evidence_id})
 
     # review inputs
     def proposed_supersessions(self) -> list[dict]:
@@ -133,6 +145,10 @@ class GraphRepository:
 
     def search(self, text: str) -> list[dict]:
         return self.g.query(Q.SEARCH, {"q": text.lower()})
+
+    def integrity_inputs(self) -> dict:
+        return {"supersessions": self.g.query(Q.INTEGRITY_SUPERSESSIONS), "decisions": self.g.query(Q.INTEGRITY_DECISIONS),
+                "evidence": self.g.query(Q.INTEGRITY_EVIDENCE)}
 
     def counts(self) -> dict[str, int]:
         return {r["label"]: r["n"] for r in self.g.query(Q.COUNT_BY_LABEL)}

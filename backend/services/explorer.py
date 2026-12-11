@@ -8,6 +8,7 @@ from backend.repositories.graph_repository import GraphRepository
 from backend.seed.data import PROJECT
 from backend.services.freshness import evidence_freshness, supersession
 from backend.services.history import now_iso
+from backend.services.integrity import check as integrity_check
 from backend.services.review import ReviewService, group_claims
 
 OPEN_ISSUE = {"open"}
@@ -21,6 +22,37 @@ def node_title(label: str, props: dict) -> str:
 def to_node(label: str, props: dict) -> dict:
     return {"id": props["id"], "label": label, "title": node_title(label, props), "status": props.get("status"),
             "review_status": props.get("review_status"), "props": props}
+
+
+def _reachable(start: str, step: dict[str, list[str]]) -> set[str]:
+    out, todo = {start}, [start]
+    while todo:
+        for n in step.get(todo.pop(), []):
+            if n not in out:
+                out.add(n)
+                todo.append(n)
+    return out
+
+
+def topological_lineage(ids: set[str], transitions: dict[tuple, dict]) -> tuple[list[str], list[dict]]:
+    """Kahn's algorithm over approved edges, older before newer. Among decisions ready at the same
+    point, the one that came into force first goes first (latest approval that made it a successor;
+    creation-independent, since drafts can predate their predecessors), then id. Decisions left over
+    sit on a cycle: they are appended in id order and reported."""
+    preds = {d: {t["to"] for t in transitions.values() if t["from"] == d} for d in ids}
+    approved_at = {d: max((t["decided_at"] or "" for t in transitions.values() if t["from"] == d), default="") for d in ids}
+    order, done = [], set()
+    while True:
+        ready = sorted((d for d in ids if d not in done and preds[d] <= done), key=lambda d: (approved_at[d], d))
+        if not ready:
+            break
+        order.append(ready[0])
+        done.add(ready[0])
+    stuck = sorted(ids - done)
+    problems = [{"kind": "cycle", "decisions": stuck,
+                 "explanation": f"Approved supersessions form a cycle among {', '.join(stuck)}; no decision on it can be "
+                                f"in force. This needs correcting in the data."}] if stuck else []
+    return order + stuck, problems
 
 
 class ExplorerService:
@@ -131,7 +163,7 @@ class ExplorerService:
 
     # ---------------------------------------------------- supersession impact
     def reassessment(self, decision_id: str | None = None) -> dict:
-        """Work still depending on a superseded decision.
+        """Work still depending on a superseded decision, and (separately) on a rejected proposal.
 
         Open issues (and the PRs implementing them) are flagged as needing
         reassessment. Closed issues are counted separately as historical: a
@@ -173,20 +205,46 @@ class ExplorerService:
                                 + (f" {head['id']} also affects {r['component']['name']}." if r["component"] and r["successor_affects_component"] else "")),
             }
         flagged = sorted(items.values(), key=lambda x: (x["old_decision"]["id"], x["issue"]["id"]))
+        rejected = []
+        for r in self.repo.rejected_dependencies(decision_id):
+            issue, dec = r["issue"], r["decision"]
+            targets = ", ".join(t["id"] for t in r["targets"])
+            entry = {
+                "id": f"{issue['id']}@{dec['id']}", "kind": "rejected_proposal", "issue": issue, "decision": dec,
+                "targets": r["targets"], "component": r["component"],
+                "pull_requests": [{**p, "open": p["status"] in OPEN_PR} for p in sorted(r["pull_requests"], key=lambda p: p["id"])],
+                "path": [{"id": issue["id"], "label": "Issue", "title": issue["title"]}, {"rel": "DEPENDS_ON", "dir": "out"},
+                         {"id": dec["id"], "label": "Decision", "title": dec["title"]}],
+                "explanation": (f"{issue['id']} depends on {dec['id']}, a proposal that was rejected"
+                                + (f" on {dec['status_changed_at'][:10]}" if dec.get("status_changed_at") else "") + "."
+                                + (f" It never replaced {targets}." if targets else "")
+                                + " Re-plan the work against a decision in force, or close it."),
+            }
+            if issue["status"] in OPEN_ISSUE:  # closed work on a rejected proposal needs nothing
+                rejected.append(entry)
+        # Structural errors make the chain queries above return less without failing: say so.
+        integrity = [p for p in integrity_check(self.repo.integrity_inputs(), now_iso()) if p["severity"] == "error"]
         return {
             "items": flagged,
+            "rejected": rejected,
+            "integrity": integrity,
             "historical": sorted(historical.values(), key=lambda x: x["issue"]["id"]),
             "summary": {"issues": len(flagged),
                         "pull_requests_open": len({p["id"] for x in flagged for p in x["pull_requests"] if p["open"]}),
                         "superseded_decisions": len({x["old_decision"]["id"] for x in flagged}),
-                        "historical": len(historical)},
+                        "historical": len(historical),
+                        "rejected": len(rejected)},
         }
 
     # ------------------------------------------------------------- lineage
     def lineage(self, decision_id: str) -> dict:
-        """The whole chain of approved supersessions this decision belongs to, oldest first, with the
-        reason for every transition, the evidence behind each decision and its open work. Proposed
-        supersessions touching the chain are listed separately: they have not replaced anything."""
+        """The approved supersessions this decision is connected to, with the reason and approver of
+        every transition, the evidence behind each decision and its open work.
+
+        Decisions are in topological order (each after everything it replaced; approval time, then id,
+        breaks ties), and each one names what it replaces and what replaced it, so a merge or a branch
+        is shown as such and never flattened into one chain. Pending proposals are listed separately,
+        only where they touch this decision's own line (its predecessors and successors)."""
         seen, frontier = {decision_id}, [decision_id]
         transitions: dict[tuple, dict] = {}
         pending: dict[tuple, dict] = {}
@@ -206,22 +264,52 @@ class ExplorerService:
                         if other not in seen and len(seen) < 12:  # same bound family as the *1..6 traversals
                             seen.add(other)
                             frontier.append(other)
+        transitions = {k: t for k, t in transitions.items() if t["from"] in seen and t["to"] in seen}
+        replaces = {d: sorted(t["to"] for t in transitions.values() if t["from"] == d) for d in seen}
+        replaced_by = {d: sorted(t["from"] for t in transitions.values() if t["to"] == d) for d in seen}
+        for t in transitions.values():
+            t["approved_by"] = self._approver(t)
+
+        order, problems = topological_lineage(seen, transitions)
+        problems += [{"kind": "multiple_successors", "decisions": [d, *replaced_by[d]],
+                      "explanation": f"{d} has {len(replaced_by[d])} approved successors ({', '.join(replaced_by[d])}); "
+                                     f"a decision should be replaced by at most one."}
+                     for d in sorted(seen) if len(replaced_by[d]) > 1]
+
+        line = _reachable(decision_id, replaces) | _reachable(decision_id, replaced_by)
         decisions = []
-        for did in seen:
+        for did in order:
             d = self.repo.get_decision(did)
             claims = group_claims(self.repo.lineage(did))
             issues = self.repo.impact(did)["issues"]
             dd = d["decision"]
             decisions.append({**{k: dd.get(k) for k in ("id", "title", "status", "owner", "created_at", "status_changed_at")},
+                              "replaces": replaces[did], "replaced_by": replaced_by[did], "on_line": did in line,
                               "components": [{"id": c["id"], "name": c["name"]} for c in d["components"]],
-                              "evidence": sorted({(e["id"], e["relation"]) for c in claims for e in c["evidence"]}),
+                              "evidence": [{"id": i, "relation": r} for i, r in sorted({(e["id"], e["relation"]) for c in claims for e in c["evidence"]})],
                               "open_issues": sorted(i["issue"]["id"] for i in issues if i["issue"]["status"] in OPEN_ISSUE)})
-        # shortcut: orders by created_at, exact for linear chains; a merge of two lines would need a topological sort.
-        decisions.sort(key=lambda d: (d["created_at"] or "", d["id"]))
-        for d in decisions:
-            d["evidence"] = [{"id": i, "relation": r} for i, r in d["evidence"]]
-        return {"decisions": decisions, "transitions": sorted(transitions.values(), key=lambda t: t["decided_at"] or ""),
-                "pending": sorted(pending.values(), key=lambda t: t["proposed_at"] or "")}
+        return {"decisions": decisions,
+                "transitions": sorted(transitions.values(), key=lambda t: (t["decided_at"] or "", t["from"], t["to"])),
+                "pending": sorted((p for p in pending.values() if p["from"] in line or p["to"] in line),
+                                  key=lambda t: (t["proposed_at"] or "", t["from"])),
+                "integrity": problems}
+
+    def _approver(self, t: dict) -> dict:
+        """Who approved a supersession, and where that comes from. Never guessed: the edge's
+        decided_by, else the actor of the matching review event, else of the state event that
+        recorded the replaced decision as superseded at that moment, else unknown. Events
+        reconstructed by a store upgrade carry no real actor and are skipped."""
+        if t.get("decided_by"):
+            return {"name": t["decided_by"], "basis": "edge", "event_id": None}
+        for e in self.repo.decision_review_events(t["from"]):
+            if (e.get("kind") == "supersession" and e.get("edge_to") == t["to"] and e.get("to_state") == "approved"
+                    and e.get("origin") != "migration" and e.get("actor")):
+                return {"name": e["actor"], "basis": "review_event", "event_id": e["id"]}
+        for e in self.repo.decision_events(t["to"]):
+            if (e.get("to_state") == "superseded" and e.get("origin") != "migration" and e.get("actor")
+                    and (not t.get("decided_at") or e["effective_at"] == t["decided_at"])):
+                return {"name": e["actor"], "basis": "state_event", "event_id": e["id"]}
+        return {"name": None, "basis": "unknown", "event_id": None}
 
     # ------------------------------------------------------------------ graph
     def neighbourhood(self, decision_id: str) -> dict | None:
@@ -234,6 +322,12 @@ class ExplorerService:
             nodes[a["id"]], nodes[b["id"]] = a, b
             key = f"{a['id']}|{row['type']}|{b['id']}"
             edges[key] = {"id": key, "source": a["id"], "target": b["id"], "type": row["type"], "props": row["props"]}
+        now = now_iso()
+        for e in edges.values():
+            if e["type"] == "FROM_SOURCE" and nodes[e["source"]]["label"] == "Evidence":
+                ev = nodes[e["source"]]
+                ev["freshness"] = evidence_freshness(ev["props"], nodes[e["target"]]["props"].get("kind"), now)
+                ev["supersession"] = supersession(ev["props"])
         return {"root": decision_id, "nodes": list(nodes.values()), "edges": list(edges.values())}
 
     def node(self, node_id: str) -> dict | None:
@@ -264,11 +358,25 @@ class ExplorerService:
 
     # -------------------------------------------------------------- evidence
     def evidence(self, evidence_id: str) -> dict | None:
-        return self.repo.get_evidence(evidence_id)
+        row = self.repo.get_evidence(evidence_id)
+        if row is None:
+            return None
+        return {**row, "freshness": evidence_freshness(row["evidence"], row["source"].get("kind"), now_iso()),
+                "supersession": supersession(row["evidence"])}
 
     def sources(self) -> list[dict]:
-        return [{**r["source"], "evidence_count": r["evidence_count"], "decision_ids": sorted(set(r["decision_ids"]))}
-                for r in self.repo.list_sources()]
+        now, out = now_iso(), []
+        for r in self.repo.list_sources():
+            src = r["source"]
+            counts = {"stale": 0, "due_soon": 0, "unknown": 0, "superseded": 0}
+            for e in self.repo.source_evidence(src["id"]):
+                state = evidence_freshness(e["evidence"], src.get("kind"), now)["state"]
+                if state in counts:
+                    counts[state] += 1
+                counts["superseded"] += bool(e["evidence"].get("superseded_at"))
+            out.append({**src, "evidence_count": r["evidence_count"], "decision_ids": sorted(set(r["decision_ids"])),
+                        "freshness": counts})
+        return out
 
     def source(self, source_id: str) -> dict | None:
         src = self.repo.get_source(source_id)
@@ -336,7 +444,7 @@ class ExplorerService:
             "counts": self.repo.counts(),
             "activity": activity[:12],
             "reviews": [{"id": i["id"], "kind": i["kind"], "decision": {k: i["decision"][k] for k in ("id", "title", "status")},
-                         "reasons": i["reasons"], "opened_at": i["opened_at"],
+                         "reasons": i["reasons"], "lead_reason": i.get("lead_reason"), "target_in_force": i.get("target_in_force", False), "opened_at": i["opened_at"],
                          "proposals": [{k: p["decision"][k] for k in ("id", "title", "status")} for p in i["proposals"]],
                          "challenge_count": sum(1 for c in i["challenges"] if c["relation"] == "CONTRADICTS"),
                          "open_issue_count": len(i["impact"]["open_issues"])} for i in reviews],

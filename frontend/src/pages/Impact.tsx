@@ -2,7 +2,7 @@ import { Network } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useDecisions, useImpact, useOverview, useReassessment, type Impact } from '../api'
-import { ReassessmentList } from '../components/Reassessment'
+import { ReassessmentList, RejectedList } from '../components/Reassessment'
 import {
   Button, Empty, EntityLink, ErrorState, Mono, PathTrail, Skeleton, StatusBadge, TYPE, WorkStatus, cx,
 } from '../components/ui'
@@ -128,6 +128,12 @@ export default function ImpactPage() {
               <h2 className="text-sm font-semibold text-fg">Work requiring reassessment <span className="font-normal text-fg-3">· {data.decision.id} is superseded, but open work still depends on it</span></h2>
               <code className="mt-1 mb-3 block font-mono text-2xs text-fg-3">(Issue)-[:DEPENDS_ON]-&gt;(old)&lt;-[:SUPERSEDES*1..6 {'{'}state:'approved'{'}'}]-(in force)</code>
               <ReassessmentList data={reassessment} highlight={highlight} />
+            </section>
+          )}
+          {data.decision.status === 'rejected' && reassessment && reassessment.rejected.length > 0 && (
+            <section className="rounded-lg border border-warn/40 bg-s1 p-4">
+              <h2 className="text-sm font-semibold text-fg">Work requiring reassessment <span className="font-normal text-fg-3">· {data.decision.id} was rejected, but open work still depends on it</span></h2>
+              <div className="mt-3"><RejectedList items={reassessment.rejected} highlight={highlight} /></div>
             </section>
           )}
           <Flow data={data} highlight={highlight} />

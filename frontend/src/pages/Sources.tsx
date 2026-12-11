@@ -139,6 +139,14 @@ export default function SourcesPage() {
                 <div className="flex items-center justify-between"><span className="font-mono text-2xs uppercase text-fg-3">{KIND_LABEL[s.kind] ?? s.kind}</span><span className="font-mono text-2xs text-fg-4">{fmtDate(s.published_at)}</span></div>
                 <div className={cx('mt-0.5 text-sm leading-snug', s.id === id ? 'text-fg' : 'text-fg-2')}>{s.title}</div>
                 <div className="mt-1 text-2xs text-fg-4">{s.evidence_count} evidence · informs {s.decision_ids.join(', ') || '—'}</div>
+                {s.freshness && (s.freshness.stale + s.freshness.due_soon + s.freshness.superseded + s.freshness.unknown) > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-x-2.5 font-mono text-2xs" title="Evidence from this source, by age policy and explicit replacement">
+                    {s.freshness.stale > 0 && <span className="text-warn">{s.freshness.stale} stale</span>}
+                    {s.freshness.due_soon > 0 && <span className="text-fg-3">{s.freshness.due_soon} re-check due</span>}
+                    {s.freshness.superseded > 0 && <span className="text-contest">{s.freshness.superseded} superseded</span>}
+                    {s.freshness.unknown > 0 && <span className="text-fg-3">{s.freshness.unknown} age unknown</span>}
+                  </div>
+                )}
               </Link>
             </li>
           ))}

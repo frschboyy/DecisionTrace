@@ -1,7 +1,8 @@
 """Rule-based evidence freshness. Computed on read, never stored, never changes a decision.
 
 Four signals are kept apart because they mean different things:
-- age (freshness.state): current / due_soon / stale / no_policy, from the source kind's policy;
+- age (freshness.state): current / due_soon / stale / no_policy, from the source kind's policy,
+  or unknown when the observation date is missing, unreadable or in the future;
 - superseded: a person explicitly recorded that newer evidence replaces this one;
 - unverified: the extracted evidence has not been checked (Evidence.review_status);
 - contradicted: other evidence CONTRADICTS a claim (handled by the review queue's acknowledgements).
@@ -14,31 +15,55 @@ from datetime import datetime, timedelta, timezone
 from backend import config
 
 
-def _dt(iso: str) -> datetime:
-    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+def _dt(iso: str | None) -> datetime | None:
+    """Parse an ISO date or timestamp. Date-only and naive values are UTC (never the server's local
+    zone, so results do not depend on the host). None when missing or unparseable."""
+    if not iso or not isinstance(iso, str):
+        return None
+    try:
+        d = datetime.fromisoformat(iso.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
 
 
 def _iso(d: datetime) -> str:
     return d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _in_days(n: int) -> str:
+    return "today" if n <= 0 else "tomorrow" if n == 1 else f"in {n} days"
+
+
 def evidence_freshness(evidence: dict, source_kind: str | None, now: str) -> dict:
-    observed = _dt(evidence["observed_at"])
-    age = max(0, (_dt(now) - observed).days)
-    policy = config.FRESHNESS_POLICY.get(source_kind or "")
-    base = {"age_days": age, "basis": "observed_at", "source_kind": source_kind}
+    kind = (source_kind or "").strip().lower() or None
+    policy = config.FRESHNESS_POLICY.get(kind or "")
+    base = {"basis": "observed_at", "source_kind": kind, "review_after_days": policy and policy["review_after_days"],
+            "warn_days": policy and policy.get("warn_days", 0), "policy_why": policy and policy.get("why")}
+    observed, at = _dt(evidence.get("observed_at")), _dt(now)
+    if observed is None:
+        raw = evidence.get("observed_at")
+        return {**base, "state": "unknown", "age_days": None, "due_at": None,
+                "explanation": (f"Its observation date ({raw!r}) cannot be read" if raw else "No observation date is recorded")
+                + ", so its age cannot be judged. It is not treated as stale; correct the record if it matters."}
+    if observed > at:
+        return {**base, "state": "unknown", "age_days": None, "due_at": None,
+                "explanation": f"Its observation date ({observed:%d %b %Y}) is in the future, which is likely a data error, "
+                               f"so its age cannot be judged."}
+    age = (at - observed).days
     if not policy:
-        return {**base, "state": "no_policy", "due_at": None, "review_after_days": None,
-                "explanation": f"No review interval is configured for {source_kind or 'this'} evidence, so its age is not treated as a concern."}
-    due = observed + timedelta(days=policy["review_after_days"])
-    left = (due - _dt(now)).days
-    if _dt(now) >= due:
-        state, what = "stale", f"is {age} days old, past the {policy['review_after_days']}-day review interval for {source_kind} evidence"
+        return {**base, "state": "no_policy", "age_days": age, "due_at": None,
+                "explanation": f"No review interval is configured for {kind or 'this'} evidence, so its age is not treated as a concern."}
+    days = policy["review_after_days"]
+    due = observed + timedelta(days=days)
+    left = (due - at).days
+    if at >= due:
+        state, what = "stale", f"is {age} days old, past the {days}-day review interval of the {kind} policy"
     elif left <= policy.get("warn_days", 0):
-        state, what = "due_soon", f"reaches the {policy['review_after_days']}-day review interval for {source_kind} evidence in {left} days"
+        state, what = "due_soon", f"reaches the {days}-day review interval of the {kind} policy {_in_days(left)}"
     else:
-        state, what = "current", f"is {age} days old, inside the {policy['review_after_days']}-day review interval for {source_kind} evidence"
-    return {**base, "state": state, "due_at": _iso(due), "review_after_days": policy["review_after_days"],
+        state, what = "current", f"is {age} days old, inside the {days}-day review interval of the {kind} policy"
+    return {**base, "state": state, "age_days": age, "due_at": _iso(due),
             "explanation": f"Observed {observed:%d %b %Y}; it {what}. {policy.get('why', '')}".strip()}
 
 
@@ -71,6 +96,11 @@ def decision_concerns(claims: list[dict], last_assessed_at: str | None) -> list[
             elif fresh.get("state") in ("stale", "due_soon"):
                 out.append({**ref, "kind": fresh["state"], "since": fresh["due_at"],
                             "needs_review": fresh["state"] == "stale" and fresh["due_at"] > since,
+                            "policy": {"source_kind": fresh["source_kind"], "review_after_days": fresh["review_after_days"],
+                                       "warn_days": fresh["warn_days"]},
+                            "explanation": f"{e['id']}: {fresh['explanation']}"})
+            elif fresh.get("state") == "unknown":  # shown, never hidden, but not a reason to re-review
+                out.append({**ref, "kind": "unknown_age", "since": None, "needs_review": False,
                             "explanation": f"{e['id']}: {fresh['explanation']}"})
             if e.get("review_status") == "needs_review":
                 out.append({**ref, "kind": "unverified", "since": e["recorded_at"], "needs_review": False,

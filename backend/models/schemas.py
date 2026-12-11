@@ -56,7 +56,7 @@ class StateEvent(Open):
 class EvidenceLink(Open):
     id: str
     excerpt: str
-    observed_at: str  # when the event or measurement happened
+    observed_at: Optional[str] = None  # when the event or measurement happened; may be missing in legacy data
     recorded_at: str  # when the team had it (source published / evidence recorded)
     confidence: float
     review_status: str
@@ -197,6 +197,11 @@ class SupersedeEvidenceRequest(BaseModel):
     actor: Actor
     reason: Reason
     replacement_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]] = None
+
+
+class RetractSupersessionRequest(BaseModel):
+    actor: Actor
+    reason: Reason
 
 
 class ReviewActionResult(BaseModel):

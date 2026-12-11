@@ -67,7 +67,7 @@ flowchart LR
 | Models | `backend/models/schemas.py` | Pydantic response and request models. |
 | Repositories | `backend/repositories/` | Every Cypher statement, all parameterised. |
 | Services | `backend/services/` | Impact paths, supersession reassessment, review-queue derivation, review actions and acknowledgements, as-of reconstruction, source integrity checks. |
-| API | `backend/api/app.py` | Read-only endpoints plus four writes: `POST /api/decisions/{id}/review`, `POST /api/decisions/{id}/evidence/{evidence_id}/acknowledge`, `POST /api/decisions/{id}/stewardship` (owner, next review date) and `POST /api/evidence/{id}/supersede`. Every write appends an event. No arbitrary Cypher is accepted. |
+| API | `backend/api/app.py` | Read-only endpoints plus five writes: `POST /api/decisions/{id}/review`, `POST /api/decisions/{id}/evidence/{evidence_id}/acknowledge`, `POST /api/decisions/{id}/stewardship` (owner, next review date), `POST /api/evidence/{id}/supersede` and `POST /api/evidence/{id}/retract-supersession`. Every write checks its preconditions and writes inside one transaction (a conflicting concurrent write gets 409 and nothing is applied) and appends an event. `GET /api/integrity` is a read-only graph integrity report, summarised in `/api/health`. No arbitrary Cypher is accepted. |
 | Upgrade | `backend/database/migrate.py` | Additive, idempotent upgrade of stores created by an earlier version (fills `Evidence.recorded_at` and supersession history). |
 | Seed | `backend/seed/` | A deterministic demo project. Evidence anchors are computed from the real source files. |
 | Frontend | `frontend/` | Seven routes (Overview, Decisions, Evidence graph, Impact analysis, Review queue, Sources, History), a global inspector drawer addressable by URL (`?inspect=ID`), and a command palette. |
@@ -180,11 +180,13 @@ Two kinds of decision can be under review, and they get different actions:
 
 ## Keeping decisions current
 
-- **Evidence freshness** is computed on read from the evidence's `observed_at` and a per-source-kind policy in `backend/config.py` (`FRESHNESS_POLICY`, overridable with the `DECISIONTRACE_FRESHNESS_POLICY` JSON env var). Defaults: benchmarks 180 days, reviews 365 days; ADRs, RFCs and postmortems have no expiry and are never flagged for age. States: *current*, *re-check due soon*, *stale*, *no policy*. They stay separate from *superseded* (a person recorded that newer evidence replaces it), *unverified* (`review_status`) and *contradicted* (claim-level, handled by acknowledgements). Every flag carries an explanation.
+- **Evidence freshness** is computed on read from the evidence's `observed_at` and a per-source-kind policy in `backend/config.py` (`FRESHNESS_POLICY`, overridable with the `DECISIONTRACE_FRESHNESS_POLICY` JSON env var, merged per kind and field over the defaults, e.g. `{"benchmark": {"review_after_days": 90}}`; `{"review": null}` turns a kind off; kinds are case-insensitive; an invalid value stops the server at startup with a readable error). Defaults: benchmarks 180 days, reviews 365 days; ADRs, RFCs and postmortems have no expiry and are never flagged for age. States: *current*, *re-check due soon*, *stale*, *no policy*, and *age unknown* when `observed_at` is missing, unreadable or in the future (shown, never treated as stale). Date-only and naive timestamps are read as UTC. They stay separate from *superseded* (a person recorded that newer evidence replaces it), *unverified* (`review_status`) and *contradicted* (claim-level, handled by acknowledgements). Every flag carries an explanation.
 - **Decision roll-up.** Stale or superseded *supporting* evidence is listed on the decision, naming the evidence responsible. A decision enters the review queue for it only if the concern arose after the decision was last assessed (any status change or reaffirmation by a person). Status never changes automatically.
 - **Ownership.** *Owner* (accountable, editable) is distinct from *Created by* (the actor on the decision's creation event, or *Unknown* when that is missing or reconstructed) and *Last assessed* (latest human status change or reaffirmation).
-- **Review scheduling.** An optional next review date puts the decision in the queue as *review due soon* (within `DECISIONTRACE_REVIEW_DUE_SOON_DAYS`, default 14) or *review overdue*, until someone assesses it on or after that date. Owner and date changes append `metadata_change` review events with previous and new values.
-- **Lineage.** The decision page shows the whole approved supersession chain, oldest first, with why and when each transition happened, the evidence behind each decision and its open work. Pending proposals are listed separately.
+- **Review scheduling.** An optional next review date puts the decision in the queue as *review due soon* (within `DECISIONTRACE_REVIEW_DUE_SOON_DAYS`, default 14) or *review overdue*, until someone assesses it on or after that date. Dates are UTC calendar days: a review is *due today* through its whole day and *overdue* from the next; past dates are rejected. Only conclusive actions count as an assessment (reaffirm, mark contested, accept or reject a proposal, or a recorded status change); *keep under review* defers and does not, nor does being superseded as a side effect. Owner and date changes append `metadata_change` review events with previous and new values.
+- **Lineage.** The decision page shows the approved supersessions a decision is connected to in topological order (each decision after everything it replaced; approval time breaks ties), with exactly what each one replaced, so merges and parallel lines are never shown as one chain. Each transition shows who approved it: the edge's `decided_by`, else the actor of the matching review or state event, else *Unknown*; events reconstructed by a store upgrade never count as an approver. Pending proposals are listed only where they touch the decision's own line; cycles and double supersessions are reported as integrity problems.
+- **Evidence supersession** can be recorded only with a replacement that is current and shares a source or claim with the evidence (the dialog offers just those), after a confirmation step. A mistaken supersession is corrected with an append-only *retraction*; both events stay in the history.
+- **Work on rejected proposals.** Open issues that depend on a rejected proposal are listed under reassessment as *Depends on a rejected proposal*, separately from supersession chains.
 
 ## Screens
 
@@ -285,7 +287,7 @@ Set `DECISIONTRACE_DB` to use a different store file.
 python -m pytest
 ```
 
-There are 55 tests (`tests/test_api.py`, `tests/test_review_semantics.py`, `tests/test_maintenance.py`), each against a fresh temporary `.rl` store; the demo store is never touched. They cover:
+There are 112 tests (`tests/test_api.py`, `tests/test_review_semantics.py`, `tests/test_maintenance.py`, `tests/test_integrity.py`, `tests/test_consistency.py`, `tests/test_graph_integrity.py`), each against a fresh temporary `.rl` store; the demo store is never touched. Date-dependent tests use a fixed clock (`tests/conftest.py`). They cover:
 
 - seed integrity and separate claims per decision;
 - impact selectivity with exact expected IDs;
@@ -299,7 +301,11 @@ There are 55 tests (`tests/test_api.py`, `tests/test_review_semantics.py`, `test
 - "known as of" using recording time, not observation time;
 - whitespace-only reasons;
 - historical reconstruction before and after a change;
-- persistence across a close and reopen, and upgrading an older store.
+- persistence across a close and reopen, and upgrading an older store;
+- concurrent conflicting writes through the API (one succeeds, the rest get 409) and rollback on injected failures;
+- freshness configuration validation, missing/naive/future timestamps, scheduling boundaries;
+- topological lineage with out-of-order chains, merges, branches and cycles, and approver attribution;
+- the graph integrity report.
 
 Build the frontend for production with:
 
@@ -341,7 +347,8 @@ Stores created by an earlier version of DecisionTrace are upgraded in place on s
 - **One project.** The project selector shows the single seeded project; multi-project data is not modelled.
 - **Synthetic data, no ingestion.** There are no importers for real ADR repositories, issue trackers or Git hosts. All relationships in the demo are authored by hand.
 - **No AI features.** Nothing is generated or inferred. This is deliberate, so nothing can silently change a decision's state.
-- **No undo.** History is append-only by design; to reverse an action, take another action (for example reaffirm), or reseed.
+- **No undo.** History is append-only by design; to reverse an action, take another action (for example reaffirm, or retract an evidence supersession), or reseed.
+- **Integrity is reported, not repaired.** `GET /api/integrity` finds cycles, double supersession, status/edge mismatches, orphaned proposals and timestamp problems; fixing them is a deliberate data correction.
 
 ## Repository layout
 

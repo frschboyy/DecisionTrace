@@ -69,7 +69,7 @@ function ActivityRow({ a }: { a: Activity }) {
 }
 
 const KIND_LABEL: Record<string, string> = {
-  proposal_review: 'Proposal review', reconsideration: 'Existing decision · reconsideration', orphaned_proposal: 'Orphaned proposal',
+  proposal_review: 'Replacement proposed', reconsideration: 'Existing decision · reconsideration', orphaned_proposal: 'Orphaned proposal',
 }
 const REASON_LABEL: Record<string, string> = {
   competing_proposal: 'Competing proposal',
@@ -78,8 +78,10 @@ const REASON_LABEL: Record<string, string> = {
   status_contested: 'Marked contested',
   status_under_review: 'Under review',
   review_overdue: 'Review overdue',
+  review_due_today: 'Review due today',
   review_due_soon: 'Review due soon',
   evidence_freshness: 'Evidence needs re-check',
+  proposal_evidence: "Proposal's evidence needs re-check",
 }
 
 function Attention({ data }: { data: Overview }) {
@@ -93,13 +95,13 @@ function Attention({ data }: { data: Overview }) {
           <Link to={`/reviews/${r.decision.id}`} className="group block rounded-lg border border-line bg-s2 p-3.5 transition-colors hover:border-line-strong hover:bg-s3">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-2"><Mono>{r.decision.id}</Mono><StatusBadge status={r.decision.status} size="xs" /><span className="text-2xs uppercase tracking-[0.06em] text-fg-4">{KIND_LABEL[r.kind]}</span></div>
+                <div className="flex items-center gap-2"><Mono>{r.decision.id}</Mono><StatusBadge status={r.decision.status} size="xs" /><span className="text-2xs uppercase tracking-[0.06em] text-fg-4">{KIND_LABEL[r.kind]}{r.kind === 'proposal_review' && r.target_in_force ? ` · ${r.decision.id} in force` : ''}</span></div>
                 <div className="mt-1 text-sm font-medium leading-snug text-fg">{r.decision.title}</div>
               </div>
               <ArrowRight size={14} className="mt-1 shrink-0 text-fg-4 group-hover:text-accent" />
             </div>
             <div className="mt-2.5 flex flex-wrap gap-1.5">
-              {r.reasons.map((reason) => (
+              {[...(r.lead_reason ? [r.lead_reason] : []), ...r.reasons.filter((x) => x !== r.lead_reason)].map((reason) => (
                 <span key={reason} className={cx('inline-flex items-center gap-1 rounded border px-1.5 py-px text-2xs font-medium',
                   reason === 'contradicting_evidence' || reason === 'orphaned_proposal' || reason === 'review_overdue' ? 'border-[color-mix(in_srgb,var(--color-bad)_35%,transparent)] text-bad' : 'border-[color-mix(in_srgb,var(--color-warn)_35%,transparent)] text-warn')}>
                   {reason === 'competing_proposal' ? <GitCompareArrows size={11} /> : <TriangleAlert size={11} />}
@@ -125,10 +127,10 @@ function Reassess() {
   if (!data) return null
   return (
     <section aria-labelledby="reassess">
-      <SectionHeader id="reassess" title="Work requiring reassessment" count={data.items.length}>
+      <SectionHeader id="reassess" title="Work requiring reassessment" count={data.items.length + (data.rejected?.length ?? 0)}>
         <span className="text-2xs text-fg-4">open issues and PRs still built on a superseded decision</span>
       </SectionHeader>
-      <p className="mb-2 max-w-3xl text-xs text-fg-3">Found by following approved <span className="font-mono text-fg-2">SUPERSEDES</span> chains of any length back from the decision now in force to the old decision an issue still <span className="font-mono text-fg-2">DEPENDS_ON</span>. Proposed or rejected supersessions never count.</p>
+      <p className="mb-2 max-w-3xl text-xs text-fg-3">Found by following approved <span className="font-mono text-fg-2">SUPERSEDES</span> chains of any length back from the decision now in force to the old decision an issue still <span className="font-mono text-fg-2">DEPENDS_ON</span>. Proposed or rejected supersessions never count as replacements; open work built on a rejected proposal is listed separately.</p>
       <ReassessmentList data={data} />
     </section>
   )

@@ -6,7 +6,7 @@ import {
   Button, Confidence, EntityLink, ErrorState, Loading, Mono, RelationTag, ReviewStatus, StatusBadge, TYPE, TypeIcon, WorkStatus, fmtDateTime,
 } from './ui'
 import { sourceHref, useInspector } from './inspector-context'
-import { SupersedeEvidenceDialog, SupersededTag } from './Maintenance'
+import { RetractSupersessionDialog, SupersedeEvidenceDialog, SupersededTag } from './Maintenance'
 
 const HIDDEN = new Set(['id', 'title', 'name', 'text', 'excerpt', 'status', 'review_status', 'char_start', 'char_end', 'content_hash', 'path'])
 
@@ -93,6 +93,7 @@ export function EntityInspector() {
   const { inspected, inspect, originDecision } = useInspector()
   const { data, isLoading, error } = useNode(inspected)
   const [superseding, setSuperseding] = useState(false)
+  const [retracting, setRetracting] = useState(false)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') inspect(null) }
@@ -135,7 +136,10 @@ export function EntityInspector() {
                 <h3 className="text-2xs font-semibold uppercase tracking-[0.08em] text-fg-3">Age and replacement</h3>
                 {data.node.freshness && <p className={data.node.freshness.state === 'stale' ? 'text-warn' : 'text-fg-2'}>
                   <span className="font-mono text-2xs">{data.node.freshness.state.replace('_', ' ')}</span> · {data.node.freshness.explanation}</p>}
-                {data.node.supersession ? <p className="text-fg-2"><SupersededTag supersession={data.node.supersession} /> by {data.node.supersession.superseded_by} on {fmtDateTime(data.node.supersession.superseded_at)}: {data.node.supersession.reason}</p>
+                {data.node.supersession ? <>
+                    <p className="text-fg-2"><SupersededTag supersession={data.node.supersession} /> by {data.node.supersession.superseded_by} on {fmtDateTime(data.node.supersession.superseded_at)}: {data.node.supersession.reason}</p>
+                    <Button size="sm" variant="ghost" onClick={() => setRetracting(true)}>Retract supersession…</Button>
+                  </>
                   : <Button size="sm" onClick={() => setSuperseding(true)}>Mark as superseded…</Button>}
               </section>
             )}
@@ -159,6 +163,7 @@ export function EntityInspector() {
           ))}
         </div>
       )}
+      {retracting && data?.node.supersession && <RetractSupersessionDialog evidenceId={data.node.id} supersession={data.node.supersession} onClose={() => setRetracting(false)} />}
       {superseding && data && <SupersedeEvidenceDialog evidenceId={data.node.id} excerpt={String(data.node.props.excerpt)} onClose={() => setSuperseding(false)} />}
     </aside>
   )

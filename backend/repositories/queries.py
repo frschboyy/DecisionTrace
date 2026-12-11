@@ -100,6 +100,19 @@ RETURN properties(i) AS issue, old{.id, .title, .status, .status_changed_at} AS 
 ORDER BY old.id, i.id
 """
 
+# Work that depends on a proposal that was rejected. Kept apart from the
+# supersession chains above: a rejected proposal never replaced anything, so the
+# decision it targeted is still in force and is returned alongside.
+REJECTED_DEPENDENCIES = """
+MATCH (i:Issue)-[:DEPENDS_ON]->(d:Decision)
+WHERE d.status = 'rejected' AND ($decision_id IS NULL OR d.id = $decision_id)
+OPTIONAL MATCH (i)-[:IN_COMPONENT]->(c:Component)
+RETURN properties(i) AS issue, d{.id, .title, .status, .status_changed_at} AS decision, c{.id, .name} AS component,
+       [(d)-[s:SUPERSEDES]->(t:Decision) WHERE s.state = 'rejected' | t{.id, .title, .status}] AS targets,
+       [(p:PullRequest)-[:IMPLEMENTS]->(i) | p{.id, .title, .status}] AS pull_requests
+ORDER BY d.id, i.id
+"""
+
 # For a superseded decision: the decision now in force, reached by following
 # approved SUPERSEDES edges forward through any number of replacements (1..6).
 DECISION_IN_FORCE = """
@@ -126,8 +139,11 @@ ORDER BY e.effective_at, e.seq
 
 MAX_EVENT_SEQ = "MATCH (e:StateEvent) RETURN coalesce(max(e.seq), 0) AS seq"
 
+# Conditional on the status the caller read: if another write moved the decision
+# in between, nothing matches and the caller aborts its transaction.
 APPEND_STATE_EVENT = """
 MATCH (d:Decision {id: $decision_id})
+WHERE d.status = $from_state
 CREATE (d)-[:HAS_STATE_EVENT]->(e:StateEvent {
   id: $id, seq: $seq, from_state: $from_state, to_state: $to_state,
   effective_at: $effective_at, recorded_at: $recorded_at,
@@ -136,12 +152,14 @@ SET d.status = $to_state, d.status_changed_at = $effective_at
 RETURN properties(e) AS event
 """
 
-# Only the current state and the decision metadata change. The original
+# Only the current state and the decision metadata change. Approval also requires
+# that nothing approved already supersedes the target (one successor per decision). The original
 # proposal rationale and proposed_at are never overwritten; every transition is
 # also appended as a ReviewEvent (see APPEND_REVIEW_EVENT).
 SET_SUPERSESSION_STATE = """
 MATCH (p:Decision {id: $from_id})-[s:SUPERSEDES]->(t:Decision {id: $to_id})
 WHERE s.state = $expected_state
+  AND ($state <> 'approved' OR NOT EXISTS { (:Decision)-[a:SUPERSEDES]->(t) WHERE a.state = 'approved' })
 SET s.state = $state, s.decided_at = $decided_at, s.decided_by = $decided_by, s.decision_reason = $decision_reason
 RETURN properties(s) AS edge
 """
@@ -195,6 +213,26 @@ MATCH (e:Evidence {id: $id})
 WHERE e.superseded_at IS NULL
 SET e.superseded_at = $at, e.superseded_by = $actor, e.superseded_reason = $reason, e.replacement_evidence_id = $replacement_id
 RETURN properties(e) AS evidence
+"""
+
+# Undo the flag only; the supersession and its retraction both stay as ReviewEvents.
+RETRACT_EVIDENCE_SUPERSESSION = """
+MATCH (e:Evidence {id: $id})
+WHERE e.superseded_at IS NOT NULL
+REMOVE e.superseded_at, e.superseded_by, e.superseded_reason, e.replacement_evidence_id
+RETURN properties(e) AS evidence
+"""
+
+# Evidence that may replace $id: not itself superseded, and about the same thing, meaning
+# from the same source or linked to one of the same claims.
+REPLACEMENT_CANDIDATES = """
+MATCH (e:Evidence {id: $id})-[:FROM_SOURCE]->(src:Source)
+MATCH (o:Evidence)-[:FROM_SOURCE]->(s:Source)
+WHERE o.id <> e.id AND o.superseded_at IS NULL
+  AND (s.id = src.id OR EXISTS { (e)-[:SUPPORTS|CONTRADICTS|QUALIFIES]->(:Claim)<-[:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) })
+RETURN properties(o) AS evidence, s{.id, .title, .kind} AS source, s.id = src.id AS same_source,
+       [(e)-[:SUPPORTS|CONTRADICTS|QUALIFIES]->(c:Claim)<-[:SUPPORTS|CONTRADICTS|QUALIFIES]-(o) | c.id] AS shared_claims
+ORDER BY o.observed_at DESC, o.id
 """
 
 # ------------------------------------------------------------------- review
@@ -270,6 +308,22 @@ NEIGHBOURHOOD = [
     f"MATCH (a:PullRequest)-[r:IMPLEMENTS]->(b:Issue)-[:DEPENDS_ON]->(:Decision {{id: $id}}) RETURN {EDGE_ROW}",
     f"MATCH (a:Decision)-[r:SUPERSEDES]->(b:Decision) WHERE a.id = $id OR b.id = $id RETURN {EDGE_ROW}",
 ]
+
+# ---------------------------------------------------------------- integrity
+# Read-only inputs for the graph integrity check (services/integrity.py).
+INTEGRITY_SUPERSESSIONS = """
+MATCH (a:Decision)-[s:SUPERSEDES]->(b:Decision)
+RETURN a.id AS from_id, b.id AS to_id, a.status AS from_status, b.status AS to_status, properties(s) AS edge
+ORDER BY a.id, b.id
+"""
+
+INTEGRITY_DECISIONS = """
+MATCH (d:Decision)
+RETURN d.id AS id, d.status AS status, d.created_at AS created_at, d.status_changed_at AS status_changed_at
+ORDER BY d.id
+"""
+
+INTEGRITY_EVIDENCE = "MATCH (e:Evidence) RETURN e.id AS id, e.observed_at AS observed_at, e.recorded_at AS recorded_at ORDER BY e.id"
 
 # ------------------------------------------------------------------- search
 SEARCH = """

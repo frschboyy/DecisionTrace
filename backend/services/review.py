@@ -29,7 +29,7 @@ silently disappears.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, timedelta
 
 from backend import config
 from backend.repositories.graph_repository import GraphRepository
@@ -79,10 +79,22 @@ def group_claims(rows: list[dict], now: str | None = None) -> list[dict]:
     return list(claims.values())
 
 
+# Review actions that conclude something about a decision. keep_under_review defers; being
+# superseded is a side effect of accepting another decision. Neither is an assessment.
+CONCLUSIVE_ACTIONS = {"accept_proposal", "reject_proposal", "mark_contested", "reaffirm"}
+
+
+def is_assessment(e: dict) -> bool:
+    if e.get("from_state") is None or e.get("to_state") in ("superseded", "under_review"):
+        return False
+    if e.get("action"):
+        return e["action"] in CONCLUSIVE_ACTIONS
+    return e["to_state"] != e["from_state"]  # seed/legacy events carry no action: a real status change
+
+
 def last_assessed(events: list[dict]) -> dict | None:
-    """The latest human assessment of a decision: any status transition or reaffirmation after it was
-    created. Being superseded as a side effect of accepting another decision does not count."""
-    assessed = [e for e in events if e.get("from_state") is not None and e.get("action") != "superseded_by_proposal"]
+    """The latest human assessment of a decision: a conclusive review action or status change."""
+    assessed = [e for e in events if is_assessment(e)]
     return assessed[-1] if assessed else None
 
 
@@ -96,16 +108,27 @@ def created_by(events: list[dict]) -> str | None:
 
 
 def schedule_state(next_review_at: str | None, assessed_at: str | None, now: str) -> str | None:
-    """overdue / due_soon / scheduled, or None when no review is scheduled. A review counts as done
-    when the decision was assessed on or after its scheduled date."""
+    """scheduled / due_soon / due_today / overdue / done, or None when no review is scheduled.
+
+    Dates are UTC calendar days: a review is due through the whole of its day and overdue only from
+    the next one. It counts as done when the decision was assessed on or after its scheduled day."""
     if not next_review_at:
         return None
-    if assessed_at and assessed_at >= next_review_at:
+    due, today = next_review_at[:10], now[:10]
+    if assessed_at and assessed_at[:10] >= due:
         return "done"
-    if now >= next_review_at:
+    if today > due:
         return "overdue"
-    soon = datetime.fromisoformat(now.replace("Z", "+00:00")) + timedelta(days=config.REVIEW_DUE_SOON_DAYS)
-    return "due_soon" if soon.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") >= next_review_at else "scheduled"
+    if today == due:
+        return "due_today"
+    soon = (date.fromisoformat(today) + timedelta(days=config.REVIEW_DUE_SOON_DAYS)).isoformat()
+    return "due_soon" if due <= soon else "scheduled"
+
+
+# Queue urgency: the lowest rank among an item's reasons decides its place, and that reason leads.
+PRIORITY = {"review_overdue": 0, "contradicting_evidence": 1, "status_contested": 1, "orphaned_proposal": 2,
+            "competing_proposal": 2, "review_due_today": 3, "review_due_soon": 3, "evidence_freshness": 4,
+            "proposal_evidence": 4, "status_under_review": 5}
 
 
 class ReviewService:
@@ -199,15 +222,23 @@ class ReviewService:
                 reasons.append("contradicting_evidence")
             if d["status"] in UNDER_REVIEW:
                 reasons.append(f"status_{d['status']}")
-            if steward["schedule"] in ("overdue", "due_soon"):
+            if steward["schedule"] in ("overdue", "due_today", "due_soon"):
                 reasons.append(f"review_{steward['schedule']}")
             if any(c["needs_review"] for c in steward["evidence_concerns"]):
                 reasons.append("evidence_freshness")
+            proposal_concerns = {p["proposal"]["id"]: self.stewardship(p["proposal"])["evidence_concerns"]
+                                 for p in proposals.get(dec_id, [])}
+            if any(c["needs_review"] for cs in proposal_concerns.values() for c in cs):
+                reasons.append("proposal_evidence")
             if not reasons:
                 continue
             items.append(self._build_item(row, reasons, proposals.get(dec_id, []), challenge_rows.get(dec_id, []),
-                                          open_challenges, accepted_at, steward))
+                                          open_challenges, accepted_at, steward, proposal_concerns))
+        for item in items:
+            item["lead_reason"] = min(item["reasons"], key=lambda r: PRIORITY.get(r, 9))
+            item["priority"] = PRIORITY.get(item["lead_reason"], 9)
         items.sort(key=lambda i: i["opened_at"], reverse=True)
+        items.sort(key=lambda i: i["priority"])  # stable: most urgent first, newest first within a rank
         return items
 
     def stewardship(self, decision: dict, events: list[dict] | None = None, claims: list[dict] | None = None,
@@ -293,7 +324,8 @@ class ReviewService:
         return {"state": "acknowledged", **ack}
 
     def _build_item(self, row: dict, reasons: list[str], proposals: list[dict], challenges: list[dict],
-                    open_challenges: list[dict], accepted_at: str | None, steward: dict) -> dict:
+                    open_challenges: list[dict], accepted_at: str | None, steward: dict,
+                    proposal_concerns: dict[str, list[dict]] | None = None) -> dict:
         d = row["decision"]
         existing_claims = group_claims(self.repo.lineage(d["id"]))
         proposal_views = []
@@ -306,7 +338,8 @@ class ReviewService:
                 differences.append({"subject": pc["subject"], "existing_claim": ec and {"id": ec["id"], "text": ec["text"]},
                                     "proposal_claim": {"id": pc["id"], "text": pc["text"]}})
             proposal_views.append({"decision": p["proposal"], "edge": p["edge"], "claims": p_claims,
-                                   "differences": differences})
+                                   "differences": differences,
+                                   "evidence_concerns": (proposal_concerns or {}).get(p["proposal"]["id"], [])})
         events = self.repo.decision_events(d["id"])
         baseline = self._baseline(d, accepted_at)
         open_ids = {(c["evidence"]["id"], c["claim"]["id"]) for c in open_challenges}
@@ -318,16 +351,20 @@ class ReviewService:
         opened = [c["evidence"]["recorded_at"] for c in open_challenges] + [p["edge"]["proposed_at"] for p in proposals]
         if d["status"] in UNDER_REVIEW:
             opened.append(d["status_changed_at"])
-        if "review_overdue" in reasons or "review_due_soon" in reasons:
+        if any(r.startswith("review_") for r in reasons):
             opened.append(min(d["next_review_at"], now_iso()))
         opened += [c["since"] for c in steward["evidence_concerns"] if c["needs_review"]]
+        opened += [c["since"] for cs in (proposal_concerns or {}).values() for c in cs if c["needs_review"] and c["since"]]
         kind = "proposal_review" if proposals else "reconsideration"
         return {
             "id": f"RV-{d['id']}",
             "kind": kind,
+            # A proposal review is named after the decision the proposals would replace, which is
+            # still in force until one is accepted; the UI must not present it as a proposal itself.
+            "target_in_force": kind == "proposal_review" and accepted_at is not None,
             "decision": {**d, "components": row["components"]},
             "reasons": reasons,
-            "explanation": self._explain(d, kind, proposals, challenge_views, steward),
+            "explanation": self._explain(d, kind, proposals, challenge_views, steward, proposal_concerns or {}),
             "stewardship": steward,
             "opened_at": max(opened) if opened else d["status_changed_at"],
             "existing_claims": existing_claims,
@@ -337,7 +374,8 @@ class ReviewService:
         }
 
     @staticmethod
-    def _explain(d: dict, kind: str, proposals: list[dict], challenges: list[dict], steward: dict) -> str:
+    def _explain(d: dict, kind: str, proposals: list[dict], challenges: list[dict], steward: dict,
+                 proposal_concerns: dict[str, list[dict]]) -> str:
         parts = []
         if kind == "proposal_review":
             ids = ", ".join(p["proposal"]["id"] for p in proposals)
@@ -359,37 +397,52 @@ class ReviewService:
                          f"(the claim holds under some conditions).")
         if steward["schedule"] == "overdue":
             parts.append(f"Its scheduled review on {steward['next_review_at'][:10]} has passed and it has not been assessed since.")
+        elif steward["schedule"] == "due_today":
+            parts.append(f"Its scheduled review is due today ({steward['next_review_at'][:10]}).")
         elif steward["schedule"] == "due_soon":
             parts.append(f"Its scheduled review on {steward['next_review_at'][:10]} is coming up.")
         flagged = sorted({f"{c['evidence_id']} ({c['kind']})" for c in steward["evidence_concerns"] if c["needs_review"]})
         if flagged:
             parts.append(f"Supporting evidence needs a re-check since the decision was last assessed: {', '.join(flagged)}. "
                          f"Old evidence is not necessarily wrong: re-check it, then reaffirm or reconsider the decision.")
+        for pid, concerns in sorted(proposal_concerns.items()):
+            pf = sorted({f"{c['evidence_id']} ({c['kind']})" for c in concerns if c["needs_review"]})
+            if pf:
+                parts.append(f"Evidence supporting the proposal {pid} needs a re-check before it is accepted: {', '.join(pf)}.")
         return " ".join(parts)
 
     # -------------------------------------------------------------- actions
+    def _atomic(self, fn):
+        """Run preconditions and writes as one transaction. The Relate connection lives on a single
+        worker thread, so no other request can read or write between the checks and the writes; a
+        conditional write that matches nothing (LookupError) is a conflict, and everything rolls back."""
+        try:
+            return self.repo.g.transaction(lambda _g: fn())
+        except LookupError as err:
+            raise ReviewError(f"conflict: {err}. The data changed while this was being saved; reload and try again.") from err
+
     def apply_action(self, decision_id: str, action: str, actor: str, reason: str,
                      acknowledge: list[str] | None = None) -> dict:
         if action not in ACTIONS:
             raise ReviewError(f"unknown action '{action}'", 400)
-        row = self.repo.get_decision(decision_id)
-        if row is None:
-            raise ReviewError(f"decision {decision_id} not found", 404)
-        decision = row["decision"]
-        ctx = self.context(decision)
-        why = dict(self.action_checks(decision, ctx))[action]
-        if why:
-            raise ReviewError(why)
         acknowledge = list(dict.fromkeys(acknowledge or []))
-        if action == "reaffirm":
-            pending = {c["evidence"]["id"] for c in self.open_contradictions(decision, self._challenge_rows(decision_id), ctx["accepted_at"])}
-            missing = sorted(pending - set(acknowledge))
-            if missing:
-                raise ReviewError(f"reaffirming {decision_id} requires acknowledging the contradicting evidence first: {', '.join(missing)}")
         _allowed, to_state = ACTIONS[action]
         at = now_iso()
 
-        def write(_g) -> dict:
+        def write() -> dict:
+            row = self.repo.get_decision(decision_id)
+            if row is None:
+                raise ReviewError(f"decision {decision_id} not found", 404)
+            decision = row["decision"]
+            ctx = self.context(decision)
+            why = dict(self.action_checks(decision, ctx))[action]
+            if why:
+                raise ReviewError(why)
+            if action == "reaffirm":
+                pending = {c["evidence"]["id"] for c in self.open_contradictions(decision, self._challenge_rows(decision_id), ctx["accepted_at"])}
+                missing = sorted(pending - set(acknowledge))
+                if missing:
+                    raise ReviewError(f"reaffirming {decision_id} requires acknowledging the contradicting evidence first: {', '.join(missing)}")
             review_events = [e for ev in acknowledge for e in self._acknowledge(decision_id, ev, at, actor, reason)]
             events = [self._event(decision_id, decision["status"], to_state, at, actor, reason, action)]
             if action in PROPOSAL_ACTIONS:
@@ -404,20 +457,24 @@ class ReviewService:
                                                   f"Superseded by {decision_id}: {reason}", "superseded_by_proposal"))
             return {"events": events, "review_events": review_events}
 
-        result = self.repo.g.transaction(write)
+        result = self._atomic(write)
         updated = self.repo.get_decision(decision_id)["decision"]
         return {"decision": updated, **result}
 
     def acknowledge(self, decision_id: str, evidence_id: str, actor: str, reason: str) -> dict:
-        if self.repo.get_decision(decision_id) is None:
-            raise ReviewError(f"decision {decision_id} not found", 404)
-        links = [c for c in self._challenge_rows(decision_id) if c["evidence"]["id"] == evidence_id]
-        if not links:
-            raise ReviewError(f"{evidence_id} does not contradict or qualify a claim of {decision_id}", 404)
-        if all(acknowledgement(c["relation_props"]) for c in links):
-            raise ReviewError(f"{evidence_id} was already acknowledged for {decision_id}")
         at = now_iso()
-        events = self.repo.g.transaction(lambda _g: self._acknowledge(decision_id, evidence_id, at, actor, reason))
+
+        def write() -> list[dict]:
+            if self.repo.get_decision(decision_id) is None:
+                raise ReviewError(f"decision {decision_id} not found", 404)
+            links = [c for c in self._challenge_rows(decision_id) if c["evidence"]["id"] == evidence_id]
+            if not links:
+                raise ReviewError(f"{evidence_id} does not contradict or qualify a claim of {decision_id}", 404)
+            if all(acknowledgement(c["relation_props"]) for c in links):
+                raise ReviewError(f"{evidence_id} was already acknowledged for {decision_id}")
+            return self._acknowledge(decision_id, evidence_id, at, actor, reason)
+
+        events = self._atomic(write)
         return {"decision": self.repo.get_decision(decision_id)["decision"], "events": [], "review_events": events}
 
     def _acknowledge(self, decision_id: str, evidence_id: str, at: str, actor: str, reason: str) -> list[dict]:
@@ -436,48 +493,97 @@ class ReviewService:
     # ------------------------------------------- stewardship and evidence edits
     def update_stewardship(self, decision_id: str, actor: str, reason: str | None, changes: dict) -> dict:
         """Change owner and/or next review date. Every changed field appends a ReviewEvent with its
-        previous and new value; the decision's status is never touched."""
-        row = self.repo.get_decision(decision_id)
-        if row is None:
-            raise ReviewError(f"decision {decision_id} not found", 404)
-        d = row["decision"]
-        if changes.get("next_review_at") and d["status"] in TERMINAL:
-            raise ReviewError(f"{decision_id} is {d['status']}; a decision no longer in force cannot be scheduled for review")
-        diff = {k: v for k, v in changes.items() if d.get(k) != v}
-        if not diff:
-            raise ReviewError("nothing changed: the new values equal the current ones", 422)
+        previous and new value; the decision's status is never touched. The diff is taken inside the
+        transaction, so concurrent identical requests record one change, not several."""
         at = now_iso()
 
-        def write(_g) -> list[dict]:
+        def write() -> list[dict]:
+            row = self.repo.get_decision(decision_id)
+            if row is None:
+                raise ReviewError(f"decision {decision_id} not found", 404)
+            d = row["decision"]
+            if changes.get("next_review_at") and changes["next_review_at"][:10] < now_iso()[:10]:
+                raise ReviewError(f"next_review_at {changes['next_review_at'][:10]} is in the past (dates are UTC days); "
+                                  f"schedule today or later", 422)
+            if changes.get("next_review_at") and d["status"] in TERMINAL:
+                raise ReviewError(f"{decision_id} is {d['status']}; a decision no longer in force cannot be scheduled for review")
+            diff = {k: v for k, v in changes.items() if d.get(k) != v}
+            if not diff:
+                raise ReviewError("nothing changed: the new values equal the current ones", 422)
             self.repo.set_decision_fields(decision_id, diff)
             return [self._review_event([decision_id], "metadata_change", "changed", at, actor, reason or "", "update_" + k,
                                        {"field": k, "previous_value": d.get(k), "new_value": v}) for k, v in diff.items()]
 
-        events = self.repo.g.transaction(write)
+        events = self._atomic(write)
         return {"decision": self.repo.get_decision(decision_id)["decision"], "events": [], "review_events": events}
 
     def supersede_evidence(self, evidence_id: str, actor: str, reason: str, replacement_id: str | None) -> dict:
         """Record that newer evidence replaces this one. The evidence and all its links stay in the
         graph (its contribution to earlier decisions is history); it is only flagged."""
-        row = self.repo.get_evidence(evidence_id)
-        if row is None:
-            raise ReviewError(f"evidence {evidence_id} not found", 404)
-        if row["evidence"].get("superseded_at"):
-            raise ReviewError(f"{evidence_id} was already marked superseded on {row['evidence']['superseded_at'][:10]}")
-        if replacement_id is not None:
-            if replacement_id == evidence_id:
-                raise ReviewError("evidence cannot replace itself", 422)
-            if self.repo.get_evidence(replacement_id) is None:
-                raise ReviewError(f"replacement evidence {replacement_id} not found", 404)
         at = now_iso()
-        decision_ids = sorted({d["id"] for link in row["links"] for d in link["decisions"]})
 
-        def write(_g) -> list[dict]:
+        def write() -> list[dict]:
+            row = self.repo.get_evidence(evidence_id)
+            if row is None:
+                raise ReviewError(f"evidence {evidence_id} not found", 404)
+            if row["evidence"].get("superseded_at"):
+                raise ReviewError(f"{evidence_id} was already marked superseded on {row['evidence']['superseded_at'][:10]}")
+            if replacement_id is not None:
+                self._check_replacement(row, replacement_id)
+            decision_ids = sorted({d["id"] for link in row["links"] for d in link["decisions"]})
             self.repo.mark_evidence_superseded(evidence_id, at, actor, reason, replacement_id)
             return [self._review_event(decision_ids, "evidence_supersession", "superseded", at, actor, reason,
                                        "supersede_evidence", {"evidence_id": evidence_id, "replacement_id": replacement_id})]
 
-        events = self.repo.g.transaction(write)
+        events = self._atomic(write)
+        return {"evidence": self.repo.get_evidence(evidence_id)["evidence"], "review_events": events}
+
+    def _check_replacement(self, row: dict, replacement_id: str) -> None:
+        """A replacement must exist, not be superseded itself (which also rules out cycles: a cycle needs
+        an already-superseded member), and be about the same thing: same source or a shared claim."""
+        evidence_id = row["evidence"]["id"]
+        if replacement_id == evidence_id:
+            raise ReviewError("evidence cannot replace itself", 422)
+        rep = self.repo.get_evidence(replacement_id)
+        if rep is None:
+            raise ReviewError(f"replacement evidence {replacement_id} not found", 404)
+        if rep["evidence"].get("superseded_at"):
+            by = rep["evidence"].get("replacement_evidence_id")
+            raise ReviewError(f"{replacement_id} is itself superseded{f' by {by}' if by else ''}; "
+                              f"choose the evidence that is current" + ("" if by != evidence_id else
+                              f" (choosing it would make {evidence_id} and {replacement_id} replace each other)"))
+        if replacement_id not in {c["evidence"]["id"] for c in self.repo.replacement_candidates(evidence_id)}:
+            raise ReviewError(f"{replacement_id} shares neither a source nor a claim with {evidence_id}, so it cannot "
+                              f"be recorded as its replacement; link it to the same claim first", 422)
+
+    def replacement_candidates(self, evidence_id: str) -> list[dict] | None:
+        if self.repo.get_evidence(evidence_id) is None:
+            return None
+        return [{"id": c["evidence"]["id"], "excerpt": c["evidence"].get("excerpt"), "observed_at": c["evidence"].get("observed_at"),
+                 "source": c["source"], "same_source": c["same_source"], "shared_claims": c["shared_claims"]}
+                for c in self.repo.replacement_candidates(evidence_id)]
+
+    def retract_evidence_supersession(self, evidence_id: str, actor: str, reason: str) -> dict:
+        """Correct a mistaken supersession. Append-only: the original supersession event stays, a
+        retraction event records what was undone and why, and only the flag on the evidence is cleared."""
+        at = now_iso()
+
+        def write() -> list[dict]:
+            row = self.repo.get_evidence(evidence_id)
+            if row is None:
+                raise ReviewError(f"evidence {evidence_id} not found", 404)
+            e = row["evidence"]
+            if not e.get("superseded_at"):
+                raise ReviewError(f"{evidence_id} is not marked superseded, so there is nothing to retract")
+            decision_ids = sorted({d["id"] for link in row["links"] for d in link["decisions"]})
+            self.repo.retract_evidence_supersession(evidence_id)
+            return [self._review_event(decision_ids, "evidence_supersession_retracted", "retracted", at, actor, reason,
+                                       "retract_evidence_supersession",
+                                       {"evidence_id": evidence_id, "replacement_id": e.get("replacement_evidence_id"),
+                                        "retracted_superseded_at": e["superseded_at"], "retracted_reason": e.get("superseded_reason"),
+                                        "retracted_actor": e.get("superseded_by")})]
+
+        events = self._atomic(write)
         return {"evidence": self.repo.get_evidence(evidence_id)["evidence"], "review_events": events}
 
     def _review_event(self, decision_ids: list[str], kind: str, to_state: str, at: str, actor: str, reason: str,
